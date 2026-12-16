@@ -649,8 +649,7 @@ fn source_label(kind: &str) -> &'static str {
     match kind {
         "ai" => "AI创作",
         "collect" => "收藏",
-        "plugin" | "plugin_watch" => "插件",
-        "web" | "rss" | "html_page" | "url_list" => "订阅",
+        "plugin" | "plugin_watch" | "web" | "rss" | "html_page" | "url_list" => "订阅",
         _ => "本地",
     }
 }
@@ -955,6 +954,7 @@ mod tests {
             Some("https://www.pinterest.com/board/%E8%B7%91%E8%BB%8A/ 概念车"),
         );
         assert!(board.iter().any(|(_, l)| *l == "汽车"));
+        assert!(board.iter().any(|(_, l)| *l == "订阅"));
         assert!(car.iter().any(|t| t == "来源/AI创作"));
         let wide = labels("pano.jpg", Some("image/jpeg"), Some(4000), Some(1000), None);
         assert!(wide.iter().any(|t| t == "媒体类型/全景照片"));

@@ -1082,7 +1082,21 @@ pub fn get_image_thumb(
     max_side: Option<u32>,
 ) -> Result<String, String> {
     let p = PathBuf::from(&path);
-    let _ = ensure_readable(&p)?;
+    let p = if let Ok(safe) = ensure_readable(&p) {
+        safe
+    } else {
+        let lib = state
+            .library_path
+            .canonicalize()
+            .unwrap_or_else(|_| state.library_path.clone());
+        let path_c = p
+            .canonicalize()
+            .map_err(|e| format!("路径不可用 {}: {e}", p.display()))?;
+        if !path_c.starts_with(&lib) {
+            return Err(format!("不允许读取 {}", path_c.display()));
+        }
+        path_c
+    };
     log::info!(
         target: "inspirex",
         "thumb_req path={} video={} max_side={}",

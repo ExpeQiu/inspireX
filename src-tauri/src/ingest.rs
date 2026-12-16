@@ -342,7 +342,7 @@ fn handle_request(state: Arc<AppState>, mut request: tiny_http::Request) {
             .and_then(|s| s.parse().ok())
             .unwrap_or(240u32);
         let p = PathBuf::from(&raw);
-        match ensure_readable(&p)
+        match allow_read_path(&state, &p)
             .and_then(|safe| crate::thumb::ensure_image_thumb(&safe, &state.thumb_root(), side))
         {
             Ok(thumb) => respond_media(request, &thumb, true),

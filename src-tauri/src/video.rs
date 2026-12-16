@@ -14,10 +14,23 @@ fn looks_like_video(path: &Path) -> bool {
     )
 }
 
+/// 从访达打开的 App 往往没有 Homebrew 的 PATH，不能只靠 `ffmpeg` 这个名字。
+fn ffmpeg_program() -> &'static str {
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            if Path::new(candidate).is_file() {
+                return candidate.to_string();
+            }
+        }
+        "ffmpeg".to_string()
+    })
+}
+
 pub fn has_ffmpeg() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
-        Command::new("ffmpeg")
+        Command::new(ffmpeg_program())
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -47,7 +60,7 @@ pub fn extract_scaled_frame(
     };
     let scale = max_side.map(|s| format!("scale='min({s},iw)':-2"));
     for seek in seeks {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(ffmpeg_program());
         cmd.arg("-y")
             .arg("-hide_banner")
             .arg("-loglevel")

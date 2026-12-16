@@ -683,7 +683,7 @@ function layoutSubtreeExtra(draft: Record<string, FolderLayoutEntry>, id: string
   return extra;
 }
 
-function layoutDraftDepth(draft: Record<string, FolderLayoutEntry>, id: string, guard: Set<string> = new Set()) {
+function layoutDraftDepth(draft: Record<string, FolderLayoutEntry>, id: string, guard: Set<string> = new Set()): number {
   if (guard.has(id)) return 0;
   guard.add(id);
   const parent = draft[id]?.parentId;
@@ -691,7 +691,7 @@ function layoutDraftDepth(draft: Record<string, FolderLayoutEntry>, id: string, 
   return Math.min(2, layoutDraftDepth(draft, parent, guard) + 1);
 }
 
-function layoutChainDepth(draft: Record<string, FolderLayoutEntry>, id: string, guard: Set<string> = new Set()) {
+function layoutChainDepth(draft: Record<string, FolderLayoutEntry>, id: string, guard: Set<string> = new Set()): number {
   if (guard.has(id)) return 0;
   guard.add(id);
   const parent = draft[id]?.parentId;
@@ -978,7 +978,7 @@ function FolderLayoutDialog({
           return;
         }
         seen.add(cursor);
-        const parentId = draft[cursor]?.parentId ?? null;
+        const parentId: string | null = draft[cursor]?.parentId ?? null;
         if (!parentId) break;
         if (!draft[parentId]) {
           setError(`「${folder.name}」的上级不存在。`);
@@ -1331,6 +1331,10 @@ function boundRootOf(
 }
 
 const SIDEBAR_HIDDEN_KEY = "inspirex.sidebarHiddenPaths";
+const SIDEBAR_WIDTH_KEY = "inspirex.sidebarWidth";
+const SIDEBAR_WIDTH_MIN = 180;
+const SIDEBAR_WIDTH_MAX = 480;
+const SIDEBAR_WIDTH_DEFAULT = 220;
 const GRID_SCALE_KEY = "inspirex.gridScale";
 const GRID_SCALE_MIN = 50;
 const GRID_SCALE_MAX = 200;
@@ -1340,6 +1344,24 @@ function clampGridScale(n: number): number {
   if (!Number.isFinite(n)) return 100;
   const stepped = Math.round(n / 10) * 10;
   return Math.min(GRID_SCALE_MAX, Math.max(GRID_SCALE_MIN, stepped));
+}
+
+function clampSidebarWidth(n: number): number {
+  if (!Number.isFinite(n)) return SIDEBAR_WIDTH_DEFAULT;
+  const room =
+    typeof window === "undefined" ? SIDEBAR_WIDTH_MAX : Math.max(SIDEBAR_WIDTH_MIN, window.innerWidth - 360);
+  const max = Math.min(SIDEBAR_WIDTH_MAX, room);
+  return Math.min(max, Math.max(SIDEBAR_WIDTH_MIN, Math.round(n)));
+}
+
+function loadSidebarWidth(): number {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY);
+    if (raw == null || raw.trim() === "") return SIDEBAR_WIDTH_DEFAULT;
+    return clampSidebarWidth(Number(raw));
+  } catch {
+    return SIDEBAR_WIDTH_DEFAULT;
+  }
 }
 
 function loadGridScale(): number {
@@ -1497,16 +1519,6 @@ const DIRECT_MAX_BYTES = 512 * 1024;
 
 function assetFile(libraryRoot: string, rel: string): string {
   return rel.startsWith("/") ? rel : absInLibrary(libraryRoot, rel);
-}
-
-function assetSrc(libraryRoot: string, asset: Asset): string | null {
-  if (asset.thumbPath) {
-    return convertFileSrc(assetFile(libraryRoot, asset.thumbPath));
-  }
-  const size = asset.fileSize ?? 0;
-  if (size > DIRECT_MAX_BYTES) return null;
-  if (!asset.storedPath) return null;
-  return convertFileSrc(assetFile(libraryRoot, asset.storedPath));
 }
 
 /** 网格用小图：优先库内 thumb，否则走 browse/thumb 缩放。 */
@@ -1671,7 +1683,7 @@ function sourceKindLabel(kind?: string | null): string {
     case "web":
       return "订阅";
     case "plugin":
-      return "插件";
+      return "订阅";
     case "plugin_watch":
       return "盯梢";
     case "rss":
@@ -1686,6 +1698,40 @@ function sourceKindLabel(kind?: string | null): string {
       return "收藏";
     default:
       return kind || "本地";
+  }
+}
+
+/** 入库来源分架：订阅轮询与链接收藏不要出现在同一堆里。 */
+function libraryAssetShelves(list: Asset[]): { key: string; title: string; items: Asset[] }[] {
+  const order: { key: ReturnType<typeof inboundShelf>; title: string }[] = [
+    { key: "subscribe", title: "订阅" },
+    { key: "collect", title: "收藏" },
+    { key: "ai", title: "AI创作" },
+    { key: "other", title: "其他" },
+  ];
+  return order
+    .map((row) => ({
+      ...row,
+      items: list.filter((asset) => inboundShelf(asset.sourceKind) === row.key),
+    }))
+    .filter((row) => row.items.length > 0);
+}
+
+function inboundShelf(kind?: string | null): "subscribe" | "collect" | "ai" | "other" {
+  switch (kind) {
+    case "web":
+    case "plugin":
+    case "plugin_watch":
+    case "rss":
+    case "html_page":
+    case "url_list":
+      return "subscribe";
+    case "collect":
+      return "collect";
+    case "ai":
+      return "ai";
+    default:
+      return "other";
   }
 }
 
@@ -2202,6 +2248,7 @@ export default function App() {
   const [mode, setMode] = useState<Mode>(boot.mode);
   const [navOpen, setNavOpen] = useState<Record<string, boolean>>({
     folder: true,
+    source: true,
     "org-主体": true,
     "org-来源": false,
     "org-媒体类型": false,
@@ -2346,6 +2393,39 @@ export default function App() {
   const libraryLoadLockRef = useRef(false);
   libraryMediaRef.current = libraryMedia;
   const mainRef = useRef<HTMLElement | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  const sidebarDragRef = useRef<{ startX: number; startW: number } | null>(null);
+  const commitSidebarWidth = useCallback((n: number) => {
+    const next = clampSidebarWidth(n);
+    sidebarWidthRef.current = next;
+    setSidebarWidth(next);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(next));
+    } catch {
+      /* 宽度只影响当前会话 */
+    }
+  }, []);
+  const onSidebarResizeDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    sidebarDragRef.current = { startX: e.clientX, startW: sidebarWidthRef.current };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    document.body.style.cursor = "col-resize";
+  };
+  const onSidebarResizeMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = sidebarDragRef.current;
+    if (!drag) return;
+    const next = clampSidebarWidth(drag.startW + (e.clientX - drag.startX));
+    sidebarWidthRef.current = next;
+    setSidebarWidth(next);
+  };
+  const onSidebarResizeUp = () => {
+    if (!sidebarDragRef.current) return;
+    sidebarDragRef.current = null;
+    document.body.style.cursor = "";
+    commitSidebarWidth(sidebarWidthRef.current);
+  };
   const [gridScale, setGridScale] = useState(loadGridScale);
   const setGridScalePersist = useCallback((n: number) => {
     const next = clampGridScale(n);
@@ -5746,7 +5826,10 @@ export default function App() {
 
   return (
     <GridScaleContext.Provider value={gridScale}>
-    <div className={`app ${detailOpen ? "app-detail-open" : ""} ${selecting ? "app-selecting" : ""}`}>
+    <div
+      className={`app ${detailOpen ? "app-detail-open" : ""} ${selecting ? "app-selecting" : ""}`}
+      style={{ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties}
+    >
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-name">灵犀</div>
@@ -6052,23 +6135,6 @@ export default function App() {
           订阅源
         </a>
         <a
-          className={`nav-item ${mode === "created" && !viewFolderId ? "active" : ""}`}
-          href={PATHS.created}
-          onClick={(e) =>
-            spaNav(e, () => {
-              setMode("created");
-              setViewFolderId(null);
-              setSelected(null);
-              setPicked(null);
-              setFolderId(null);
-              setColorFilter(null);
-              setStatus("");
-            })
-          }
-        >
-          AI创作
-        </a>
-        <a
           className={`nav-item ${mode === "collected" && !viewFolderId ? "active" : ""}`}
           href={PATHS.collected}
           onClick={(e) =>
@@ -6089,6 +6155,23 @@ export default function App() {
           }
         >
           收藏
+        </a>
+        <a
+          className={`nav-item ${mode === "created" && !viewFolderId ? "active" : ""}`}
+          href={PATHS.created}
+          onClick={(e) =>
+            spaNav(e, () => {
+              setMode("created");
+              setViewFolderId(null);
+              setSelected(null);
+              setPicked(null);
+              setFolderId(null);
+              setColorFilter(null);
+              setStatus("");
+            })
+          }
+        >
+          AI作品
         </a>
         </NavSection>
 
@@ -6613,6 +6696,30 @@ export default function App() {
         >
           设置
         </a>
+        <div
+          className="sidebar-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="侧栏宽度"
+          aria-valuemin={SIDEBAR_WIDTH_MIN}
+          aria-valuemax={SIDEBAR_WIDTH_MAX}
+          aria-valuenow={sidebarWidth}
+          tabIndex={0}
+          title="拖动调整宽度，双击恢复"
+          onPointerDown={onSidebarResizeDown}
+          onPointerMove={onSidebarResizeMove}
+          onPointerUp={onSidebarResizeUp}
+          onPointerCancel={onSidebarResizeUp}
+          onDoubleClick={() => commitSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowRight") commitSidebarWidth(sidebarWidthRef.current + 16);
+            else if (e.key === "ArrowLeft") commitSidebarWidth(sidebarWidthRef.current - 16);
+            else if (e.key === "Home") commitSidebarWidth(SIDEBAR_WIDTH_MIN);
+            else if (e.key === "End") commitSidebarWidth(SIDEBAR_WIDTH_MAX);
+            else return;
+            e.preventDefault();
+          }}
+        />
       </aside>
 
       <main className="main" ref={mainRef} style={mainStyle}>
@@ -7571,7 +7678,7 @@ export default function App() {
                     >
                       <div className="collect-cover">
                         <RatioThumb
-                          src={libraryRoot ? assetSrc(libraryRoot, a) : null}
+                          src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
                           alt={copy.title}
                           cacheKey={a.id}
                           width={a.width}
@@ -8294,7 +8401,7 @@ export default function App() {
                       ? mode === "generate" && generateView === "created"
                         ? "还没有入库的 AI 作品。在 AI生图 生成并入库后，会出现在这里和全部素材。"
                         : "还没有入库的 AI 创作。在 AI生图 生成并入库后，会出现在这里和全部素材。"
-                      : "还没有可展示的图片。外置卷 / 本地库 / 中转站用「追加文件夹」绑定后会显示在这里；订阅、插件、AI创作入库后也会出现。"}
+                      : "还没有可展示的图片。外置卷 / 本地库 / 中转站用「追加文件夹」绑定后会显示在这里；订阅和收藏会分成两组出现。"}
                 </p>
                 {inCreated || inSubscribed || inCollected ? null : (
                 <p className="hint">外置卷 / 本地库 / 中转站只链接原文件，不另存副本</p>
@@ -8337,10 +8444,21 @@ export default function App() {
                     </button>
                   </div>
                 ))}
-                {(linkedFolderFilter ? [] : assets).map((a) => (
+                {(mode === "library"
+                  ? libraryAssetShelves(linkedFolderFilter ? [] : assets)
+                  : [{ key: "flat", title: "", items: linkedFolderFilter ? [] : assets }]
+                ).map((shelf) => (
+                  <div className="grid-shelf-block" key={shelf.key}>
+                    {shelf.title ? (
+                      <h2 className={`grid-shelf grid-shelf-${shelf.key}`}>
+                        {shelf.title}
+                        <span className="nav-count">{shelf.items.length}</span>
+                      </h2>
+                    ) : null}
+                    {shelf.items.map((a) => (
                 <div
                   key={a.id}
-                  className={`card ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
+                  className={`card card-shelf-${inboundShelf(a.sourceKind)} ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
                   style={{ borderColor: a.dominantColor || "transparent" }}
                 >
                   <button
@@ -8381,6 +8499,8 @@ export default function App() {
                     </div>
                   </button>
                 </div>
+                    ))}
+                  </div>
                 ))}
                 <LoadMoreTrigger
                   active={libraryMediaTruncated}
@@ -8555,7 +8675,7 @@ export default function App() {
               <DetailAssetPreview libraryRoot={libraryRoot} asset={selected} />
             ) : null}
           </div>
-          <h2>{selected.filename}</h2>
+          <h2 title={collectCardCopy(selected).title}>{collectCardCopy(selected).title}</h2>
           <dl>
             <div>
               <dt>尺寸</dt>
