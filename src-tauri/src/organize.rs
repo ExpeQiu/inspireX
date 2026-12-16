@@ -161,7 +161,7 @@ pub fn organize_library(state: &AppState) -> Result<OrganizeResult, String> {
     let probes = subject_probes(state);
     let mut planned: Vec<(String, Vec<(String, String)>)> = Vec::with_capacity(assets.len());
     let mut via_clip = 0i64;
-    let mut via_ai = 0i64;
+    let via_ai = 0i64;
     for asset in &assets {
         let mut labels: Vec<(String, String)> = classify(
             &asset.filename,
@@ -183,21 +183,6 @@ pub fn organize_library(state: &AppState) -> Result<OrganizeResult, String> {
                 labels.retain(|(dim, _)| dim != DIM_SUBJECT);
                 labels.push((DIM_SUBJECT.to_string(), hit.to_string()));
                 via_clip += 1;
-            } else if via_ai < 40 {
-                let abs = state.library_path.join(&asset.stored_path);
-                match crate::promptmine::assist_classify(state, &abs) {
-                    Ok(Some(guess)) => {
-                        via_ai += 1;
-                        apply_ai_guess(&mut labels, &guess);
-                    }
-                    Ok(None) => {}
-                    Err(err) => log::warn!(
-                        target: "inspirex",
-                        "organize_ai_fail asset_id={} err={}",
-                        asset.id,
-                        err
-                    ),
-                }
             }
         }
         planned.push((asset.id.clone(), labels));
@@ -209,7 +194,7 @@ pub fn organize_library(state: &AppState) -> Result<OrganizeResult, String> {
             .iter()
             .map(|(dim, label)| format!("{TAG_PREFIX}{dim}/{label}"))
             .collect();
-        db::replace_prefixed_tags(&tx, asset_id, TAG_PREFIX, &names).map_err(|e| e.to_string())?;
+        db::replace_organize_dims(&tx, asset_id, &names).map_err(|e| e.to_string())?;
         for (dim, label) in labels {
             *counts.entry((dim.clone(), label.clone())).or_insert(0) += 1;
         }
@@ -235,27 +220,95 @@ pub fn organize_library(state: &AppState) -> Result<OrganizeResult, String> {
     })
 }
 
-fn apply_ai_guess(labels: &mut Vec<(String, String)>, guess: &crate::promptmine::AssistGuess) {
-    if guess.subject != "未识别" {
-        labels.retain(|(dim, _)| dim != DIM_SUBJECT);
-        labels.push((DIM_SUBJECT.to_string(), guess.subject.clone()));
+const AI_SUBJECT_CAP: i64 = 40;
+
+/// 看图识别主体内容，写成图片标签。不改规则归类，不移动原文件。
+pub fn organize_subjects_ai(state: &AppState) -> Result<OrganizeResult, String> {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let ep = state.ai_text();
+    let provider = crate::aisettings::effective_of(&ep.provider, &ep.api_key);
+    if provider == "mock" {
+        return Err("文本模型未配置或没有 Key。请先在设置里配置文本服务，再做 AI 打标。".into());
     }
-    let specific = [
-        "自拍", "实况照片", "人像", "长曝光", "全景照片", "慢动作", "连拍快照", "截屏", "录屏", "动图",
-    ];
-    let current = labels
+    let conn = state.open_db().map_err(|e| e.to_string())?;
+    let assets = db::list_assets(&conn, None, 8000).map_err(|e| e.to_string())?;
+    let images: Vec<_> = assets
         .iter()
-        .find(|(dim, _)| dim == DIM_MEDIA)
-        .map(|(_, label)| label.as_str());
-    let upgrade = match current {
-        Some("照片") => specific.contains(&guess.media.as_str()),
-        Some("视频") => guess.media == "录屏" || guess.media == "慢动作",
-        _ => false,
-    };
-    if upgrade {
-        labels.retain(|(dim, _)| dim != DIM_MEDIA);
-        labels.push((DIM_MEDIA.to_string(), guess.media.clone()));
+        .filter(|asset| {
+            let format = format_label(&asset.filename, asset.mime.as_deref());
+            format != "视频"
+        })
+        .collect();
+    let scanned = images.len() as i64;
+    log::info!(
+        target: "inspirex",
+        "ai_tag_start run_id={} images={} provider={}",
+        run_id,
+        scanned,
+        provider
+    );
+    let mut ai_used = 0i64;
+    let mut recognized = 0i64;
+    let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+    for asset in images {
+        if ai_used >= AI_SUBJECT_CAP {
+            break;
+        }
+        let abs = state.library_path.join(&asset.stored_path);
+        match crate::promptmine::tag_image_subjects(state, &abs) {
+            Ok(Some(labels)) => {
+                ai_used += 1;
+                db::apply_ai_content_tags(&conn, &asset.id, &labels).map_err(|e| e.to_string())?;
+                if !labels.is_empty() {
+                    recognized += 1;
+                }
+                for label in &labels {
+                    *counts.entry(label.clone()).or_insert(0) += 1;
+                }
+                log::info!(
+                    target: "inspirex",
+                    "ai_tag_ok run_id={} asset_id={} tags={}",
+                    run_id,
+                    asset.id,
+                    labels.join(",")
+                );
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!(
+                target: "inspirex",
+                "ai_tag_fail run_id={} asset_id={} err={}",
+                run_id,
+                asset.id,
+                err
+            ),
+        }
     }
+    let buckets = counts
+        .into_iter()
+        .map(|(label, count)| OrganizeBucket {
+            dimension: DIM_SUBJECT.to_string(),
+            label,
+            count,
+        })
+        .collect();
+    log::info!(
+        target: "inspirex",
+        "ai_tag_done run_id={} scanned={} recognized={} ai_used={}",
+        run_id,
+        scanned,
+        recognized,
+        ai_used
+    );
+    if ai_used == 0 {
+        return Err("没有看成图。请确认素材是图片，且文本模型可以看图。".into());
+    }
+    Ok(OrganizeResult {
+        run_id,
+        scanned,
+        tagged: recognized,
+        buckets,
+        ai_used,
+    })
 }
 
 fn bucket_list(counts: BTreeMap<(String, String), i64>) -> Vec<OrganizeBucket> {
@@ -810,5 +863,57 @@ mod tests {
             .clone();
         assert_eq!(tags.iter().filter(|t| *t == "手工").count(), 1);
         assert_eq!(tags.iter().filter(|t| t.starts_with("整理/")).count(), 7);
+    }
+
+    #[test]
+    fn ai_content_tags_replace_previous_round_and_survive_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        let conn = state.open_db().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db::insert_asset(
+            &conn,
+            "a1",
+            "car.jpg",
+            None,
+            "files/a1.jpg",
+            Some("image/jpeg"),
+            Some(10),
+            "hash1",
+            None,
+            None,
+            None,
+            "local",
+            None,
+            &now,
+        )
+        .unwrap();
+        db::set_asset_tags(&conn, "a1", &["手工".into(), "整理/主体/未识别".into()]).unwrap();
+        db::apply_ai_content_tags(&conn, "a1", &["跑车".into(), "汽车".into()]).unwrap();
+        db::apply_ai_content_tags(&conn, "a1", &["汽车".into()]).unwrap();
+        let tags = db::list_assets(&conn, None, 10).unwrap()[0].tags.clone();
+        assert!(tags.iter().any(|t| t == "手工"));
+        assert!(tags.iter().any(|t| t == "汽车"));
+        assert!(tags.iter().any(|t| t == "整理/AI标/汽车"));
+        assert!(!tags.iter().any(|t| t == "跑车"));
+        assert!(tags.iter().any(|t| t == "整理/主体/未识别"));
+        drop(conn);
+
+        organize_library(&state).unwrap();
+        let tags = db::list_assets(&state.open_db().unwrap(), None, 10).unwrap()[0]
+            .tags
+            .clone();
+        assert!(tags.iter().any(|t| t == "手工"));
+        assert!(tags.iter().any(|t| t == "汽车"));
+        assert!(tags.iter().any(|t| t == "整理/AI标/汽车"));
+        assert_eq!(tags.iter().filter(|t| *t == "汽车").count(), 1);
+    }
+
+    #[test]
+    fn organize_subjects_ai_needs_text_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        let err = organize_subjects_ai(&state).unwrap_err();
+        assert!(err.contains("文本模型"), "{err}");
     }
 }

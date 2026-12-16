@@ -14,7 +14,7 @@
 |----|------|
 | 主界面 | 浏览器 `http://127.0.0.1:1420` |
 | 一级入口 | 工具栏 **素材管理 \| AI 生图**（`/generate` 不在侧栏「来源」） |
-| 素材管理侧栏 | 全部素材、来源（外置卷 / 本地库 / 中转站 / 订阅源 / **AI创作**）、分类、标签 |
+| 素材管理侧栏 | 全部素材、来源（外置卷 / 本地库 / 中转站 / 订阅源 / **AI创作** / **收藏**）、分类、标签 |
 | AI 生图侧栏 | prompt · AI生图 · AI作品集（`/generate/prompt` `/generate` `/generate/created`） |
 | 生图分工 | `/generate` 填描述并生成/入库；`/generate/prompt` 管理常用提示词，可按参考图挖掘 |
 | 子页面 | `/library` `/volumes` `/local` `/hub` `/subscribe` `/created` `/generate` `/generate/prompt` `/generate/created` `/settings` `/folders/:id` |

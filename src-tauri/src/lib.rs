@@ -1,5 +1,7 @@
 mod aisettings;
 mod browse;
+mod cloud;
+mod classify;
 mod clip;
 mod collect;
 mod commands;
@@ -103,6 +105,15 @@ pub fn run() {
         ),
         Err(e) => log::error!(target: "inspirex", "open_db failed: {e}"),
     }
+    match library::migrate_classified_assets(&state) {
+        Ok(n) => log::info!(
+            target: "inspirex",
+            "classify_root={} moved={}",
+            state.classify_root.display(),
+            n
+        ),
+        Err(e) => log::error!(target: "inspirex", "classify_move failed: {e}"),
+    }
 
     ingest::spawn_ingest_server(state.clone());
     subscribe::spawn_subscribe_poller(state.clone());
@@ -148,6 +159,7 @@ pub fn run() {
             commands::create_tag,
             commands::set_asset_tags,
             commands::organize_library,
+            commands::organize_subjects_ai,
             commands::import_files,
             commands::import_url,
             commands::delete_asset_cmd,
@@ -199,6 +211,8 @@ pub fn run() {
             commands::sync_vprompt_prompts,
             commands::list_collects,
             commands::collect_url,
+            commands::get_cloud_status,
+            commands::archive_to_cloud,
             commands::get_ai_settings,
             commands::set_ai_settings,
         ])

@@ -14,16 +14,10 @@ const HTTP_TIMEOUT_SECS: u64 = 90;
 const MINE_PROMPT: &str = "你是文生图提示词挖掘器。根据图片写出可直接用于文生图的中文结果。\
 只输出 JSON，不要解释：{\"name\":\"不超过12字的短名称\",\"body\":\"含主体、构图、光线、风格、色彩的提示词\"}";
 
-const ASSIST_PROMPT: &str = "你在给个人素材库做归类。只根据画面判断，不要解释。\
-只输出 JSON：{\"subject\":\"人|汽车|动物|建筑|风景|食物|植物|文字|物品|未识别\",\"media\":\"视频|自拍|实况照片|人像|长曝光|全景照片|慢动作|连拍快照|截屏|录屏|动图|照片\"}。\
-subject 选画面里最主要的一类；看不清就写未识别。media 选最贴切的一类，普通静物照片写照片。";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssistGuess {
-    pub subject: String,
-    pub media: String,
-    pub provider: String,
-}
+const TAG_PROMPT: &str = "你在给个人素材库打标签。只看画面里的主体内容，不要解释。\
+只输出 JSON：{\"tags\":[\"2到6个简短中文标签\"]}。\
+每个标签 1 到 8 个字，写具体主体，例如人、汽车、跑车、猫、建筑、食物。\
+不要写格式、画幅、颜色风格、拍摄手法。看不清主体就返回 {\"tags\":[]}。";
 
 pub fn mine_from_image(state: &AppState, path: String) -> Result<MinedPrompt, String> {
     let path = path.trim();
@@ -131,8 +125,8 @@ fn mock_vocab(digest: &[u8], path: &Path) -> (&'static str, &'static str, &'stat
     )
 }
 
-/// 关键词和 CLIP 都无法判断时，用已配置的文本视觉模型看图。Mock 或无 Key 时不请求。
-pub fn assist_classify(state: &AppState, path: &Path) -> Result<Option<AssistGuess>, String> {
+/// 看图写出主体内容标签。Mock 或无 Key 时不请求。
+pub fn tag_image_subjects(state: &AppState, path: &Path) -> Result<Option<Vec<String>>, String> {
     if !path.is_file() {
         return Ok(None);
     }
@@ -141,22 +135,59 @@ pub fn assist_classify(state: &AppState, path: &Path) -> Result<Option<AssistGue
     if provider == "mock" {
         log::info!(
             target: "inspirex",
-            "organize_ai_skip reason=mock path={}",
+            "ai_tag_skip reason=mock path={}",
             path.display()
         );
         return Ok(None);
     }
-    let text = vision_text(state, path, ASSIST_PROMPT, provider == "minimax", 0.1)?;
-    let guess = parse_assist(&text, &provider);
+    let text = vision_text(state, path, TAG_PROMPT, provider == "minimax", 0.1)?;
+    let tags = parse_content_tags(&text);
     log::info!(
         target: "inspirex",
-        "organize_ai_ok provider={} subject={} media={} path={}",
+        "ai_tag_vision provider={} tags={} path={}",
         provider,
-        guess.subject,
-        guess.media,
+        tags.join(","),
         path.display()
     );
-    Ok(Some(guess))
+    Ok(Some(tags))
+}
+
+pub fn parse_content_tags(text: &str) -> Vec<String> {
+    let json_slice = text.find('{').and_then(|i| {
+        text.rfind('}')
+            .map(|j| if j >= i { &text[i..=j] } else { text })
+    });
+    let Some(raw) = json_slice else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.get("tags").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut tags = Vec::new();
+    for item in arr {
+        let Some(label) = item.as_str().map(str::trim) else {
+            continue;
+        };
+        if !content_tag_ok(label) || tags.iter().any(|t: &String| t == label) {
+            continue;
+        }
+        tags.push(label.to_string());
+        if tags.len() == 6 {
+            break;
+        }
+    }
+    tags
+}
+
+fn content_tag_ok(label: &str) -> bool {
+    let n = label.chars().count();
+    if !(1..=8).contains(&n) || label.contains('/') || label.contains(' ') {
+        return false;
+    }
+    !matches!(label, "未识别" | "未知" | "没有" | "无" | "其他" | "其它")
 }
 
 fn vision_chat(state: &AppState, path: &Path, minimax: bool) -> Result<MinedPrompt, String> {
@@ -222,43 +253,6 @@ fn vision_text(
         }
     }
     extract_chat_text(&json).ok_or_else(|| format!("视觉模型未返回文本: {json}"))
-}
-
-pub fn parse_assist(text: &str, provider: &str) -> AssistGuess {
-    let allowed_subject = [
-        "人", "汽车", "动物", "建筑", "风景", "食物", "植物", "文字", "物品", "未识别",
-    ];
-    let allowed_media = [
-        "视频", "自拍", "实况照片", "人像", "长曝光", "全景照片", "慢动作", "连拍快照", "截屏", "录屏",
-        "动图", "照片",
-    ];
-    let mut subject = "未识别".to_string();
-    let mut media = "照片".to_string();
-    let json_slice = text.find('{').and_then(|i| {
-        text.rfind('}')
-            .map(|j| if j >= i { &text[i..=j] } else { text })
-    });
-    if let Some(raw) = json_slice {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
-            if let Some(s) = v.get("subject").and_then(|x| x.as_str()) {
-                let s = s.trim();
-                if allowed_subject.contains(&s) {
-                    subject = s.to_string();
-                }
-            }
-            if let Some(s) = v.get("media").and_then(|x| x.as_str()) {
-                let s = s.trim();
-                if allowed_media.contains(&s) {
-                    media = s.to_string();
-                }
-            }
-        }
-    }
-    AssistGuess {
-        subject,
-        media,
-        provider: provider.to_string(),
-    }
 }
 
 fn caption_model(configured: &str, minimax: bool) -> String {
@@ -410,24 +404,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_assist_keeps_known_labels() {
-        let guess = parse_assist(
-            "结果：{\"subject\":\"汽车\",\"media\":\"人像\"} 完毕",
-            "minimax",
+    fn parse_content_tags_keeps_short_subjects() {
+        let tags = parse_content_tags(
+            "看图：{\"tags\":[\"跑车\",\"汽车\",\"人\",\"未识别\",\"横图 照片\",\"蓝色的超级跑车海报\",\"人/像\",\"汽车\"]} 完",
         );
-        assert_eq!(guess.subject, "汽车");
-        assert_eq!(guess.media, "人像");
-        let junk = parse_assist("{\"subject\":\"飞船\",\"media\":\"随便\"}", "minimax");
-        assert_eq!(junk.subject, "未识别");
-        assert_eq!(junk.media, "照片");
+        assert_eq!(tags, vec!["跑车".to_string(), "汽车".to_string(), "人".to_string()]);
+        assert!(parse_content_tags("没有 json").is_empty());
+        assert!(parse_content_tags("{\"tags\":[]}").is_empty());
     }
 
     #[test]
-    fn assist_skips_when_text_model_is_mock() {
+    fn tag_image_skips_when_text_model_is_mock() {
         let dir = tempdir().unwrap();
         let png = write_png(dir.path(), "car.png", [20, 40, 80]);
         let state = AppState::for_test(dir.path().join("lib"));
-        assert!(assist_classify(&state, &png).unwrap().is_none());
+        assert!(tag_image_subjects(&state, &png).unwrap().is_none());
     }
 
     #[test]

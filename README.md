@@ -33,6 +33,7 @@ npm run tauri -- dev  # 直接打开原生窗口
 | `/generate/prompt` | 常用 prompt |
 | `/generate/prompt/<id>` | prompt 三级分类 |
 | `/generate/created` | AI作品集（生图模块内） |
+| `/cloud` | 云盘（克隆原文件到百度同步目录） |
 | `/settings` | 设置（文本 / 图片 / 视频 AI 服务） |
 | `/folders/<id>` | 灵犀分类 |
 

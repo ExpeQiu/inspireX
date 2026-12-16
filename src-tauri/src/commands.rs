@@ -109,6 +109,13 @@ pub fn organize_library(
 }
 
 #[tauri::command]
+pub fn organize_subjects_ai(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::organize::OrganizeResult, String> {
+    rpc::organize_subjects_ai(&state)
+}
+
+#[tauri::command]
 pub fn import_files(
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
@@ -229,6 +236,16 @@ pub fn copy_to_hub(paths: Vec<String>, dest_dir: Option<String>) -> Result<HubCo
 }
 
 #[tauri::command]
+pub fn get_cloud_status() -> crate::cloud::CloudStatus {
+    crate::cloud::cloud_status()
+}
+
+#[tauri::command]
+pub fn archive_to_cloud(paths: Vec<String>) -> Result<crate::cloud::CloudArchiveResult, String> {
+    crate::cloud::archive_to_cloud(paths)
+}
+
+#[tauri::command]
 pub async fn list_browse_dir(
     path: Option<String>,
     limit: Option<usize>,
@@ -277,10 +294,11 @@ pub async fn list_all_linked_media(
     tag: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    roots: Option<Vec<String>>,
 ) -> Result<ExternalListing, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        rpc::list_all_linked_media(&state, tag, limit, offset)
+        rpc::list_all_linked_media(&state, tag, limit, offset, roots)
     })
     .await
     .map_err(|e| e.to_string())?

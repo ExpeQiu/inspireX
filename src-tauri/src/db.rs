@@ -617,6 +617,63 @@ pub fn set_asset_tags(conn: &Connection, asset_id: &str, tag_names: &[String]) -
     Ok(())
 }
 
+/// AI 打标的账本。侧栏隐藏 `整理/`，重跑时用它撤掉上一轮内容标签，不碰手工标签。
+pub const AI_TAG_LEDGER: &str = "整理/AI标/";
+
+/// 换掉上一轮 AI 内容标签，写入新标签。`整理/` 归类和手工标签保留。
+pub fn apply_ai_content_tags(conn: &Connection, asset_id: &str, labels: &[String]) -> DbResult<()> {
+    let existing = load_tags_for(conn, asset_id)?;
+    let previous: Vec<String> = existing
+        .iter()
+        .filter_map(|name| name.strip_prefix(AI_TAG_LEDGER).map(|s| s.to_string()))
+        .collect();
+    let mut next: Vec<String> = existing
+        .into_iter()
+        .filter(|name| {
+            if name.starts_with(AI_TAG_LEDGER) {
+                return false;
+            }
+            !previous.iter().any(|old| old == name)
+        })
+        .collect();
+    for label in labels {
+        let label = label.trim();
+        if label.is_empty() || label.contains('/') {
+            continue;
+        }
+        if !next.iter().any(|name| name == label) {
+            next.push(label.to_string());
+        }
+        let ledger = format!("{AI_TAG_LEDGER}{label}");
+        if !next.iter().any(|name| name == &ledger) {
+            next.push(ledger);
+        }
+    }
+    set_asset_tags(conn, asset_id, &next)
+}
+
+/// 重跑规则归类时只替换维度标签，保留 AI 打标账本和手工标签。
+pub fn replace_organize_dims(conn: &Connection, asset_id: &str, auto_names: &[String]) -> DbResult<()> {
+    const DIMS: [&str; 7] = ["主体", "来源", "媒体类型", "格式", "画幅", "形态", "色系"];
+    let existing = load_tags_for(conn, asset_id)?;
+    let mut next: Vec<String> = existing
+        .into_iter()
+        .filter(|name| {
+            let Some(rest) = name.strip_prefix("整理/") else {
+                return true;
+            };
+            let dim = rest.split('/').next().unwrap_or("");
+            !DIMS.contains(&dim)
+        })
+        .collect();
+    for name in auto_names {
+        if !next.iter().any(|n| n == name) {
+            next.push(name.clone());
+        }
+    }
+    set_asset_tags(conn, asset_id, &next)
+}
+
 /// 去掉指定前缀的自动标签，再写入新的一组。其余标签原样保留。
 pub fn replace_prefixed_tags(
     conn: &Connection,
@@ -829,6 +886,29 @@ pub fn delete_asset(
     tx.commit()?;
     log::info!(target: "inspirex", "delete_asset id={} stored={}", asset_id, paths.0);
     Ok(Some(paths))
+}
+
+pub fn list_asset_stores(conn: &Connection) -> DbResult<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, COALESCE(source_kind, 'local'), stored_path FROM assets",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+}
+
+pub fn set_stored_path(conn: &Connection, asset_id: &str, stored_path: &str) -> DbResult<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE assets SET stored_path = ?2, updated_at = ?3 WHERE id = ?1",
+        params![asset_id, stored_path, now],
+    )?;
+    Ok(())
 }
 
 pub fn update_asset_meta(

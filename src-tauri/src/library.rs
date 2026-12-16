@@ -62,6 +62,7 @@ fn collect_media_files(path: &Path) -> Result<Vec<PathBuf>, String> {
 
 pub struct AppState {
     pub library_path: PathBuf,
+    pub classify_root: PathBuf,
     thumb_root: RwLock<PathBuf>,
     pub ai_mock_mode: bool,
     pub db_path: PathBuf,
@@ -104,8 +105,10 @@ impl AppState {
             .and_then(|s| s.parse().ok())
             .unwrap_or(360);
         let thumb_root = crate::thumb::resolve_thumb_root(&library_path);
+        let classify_root = crate::classify::resolve_classify_root(&library_path);
         Self {
             library_path,
+            classify_root,
             thumb_root: RwLock::new(thumb_root),
             ai_mock_mode,
             db_path,
@@ -128,6 +131,7 @@ impl AppState {
         let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         Self {
             library_path: library_path.clone(),
+            classify_root: library_path.join("classify"),
             thumb_root: RwLock::new(library_path.join("thumb-cache")),
             ai_mock_mode: true,
             db_path,
@@ -152,6 +156,8 @@ impl AppState {
         std::fs::create_dir_all(self.library_path.join("files"))?;
         std::fs::create_dir_all(self.library_path.join("thumbs"))?;
         std::fs::create_dir_all(self.library_path.join("inbox"))?;
+        crate::classify::ensure_buckets(&self.classify_root)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         Ok(())
     }
 
@@ -524,8 +530,15 @@ fn import_one(
         .and_then(|e| e.to_str())
         .unwrap_or("bin")
         .to_ascii_lowercase();
-    let stored_rel = format!("files/{id}.{ext}");
-    let stored_abs = state.library_path.join(&stored_rel);
+    let (stored_rel, stored_abs) = if let Some(dir) =
+        crate::classify::bucket_dir(&state.classify_root, &opts.source_kind)
+    {
+        let abs = dir.join(format!("{id}.{ext}"));
+        (abs.display().to_string(), abs)
+    } else {
+        let rel = format!("files/{id}.{ext}");
+        (rel.clone(), state.library_path.join(&rel))
+    };
     if let Some(parent) = stored_abs.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -678,6 +691,85 @@ pub fn delete_asset(
         deleted: true,
         files_removed,
     })
+}
+
+/// 把已入库的收藏 / AI创作 / 订阅副本挪到分类目录。跨盘时复制后再删原件。
+pub fn migrate_classified_assets(state: &AppState) -> Result<usize, String> {
+    crate::classify::ensure_buckets(&state.classify_root)?;
+    let conn = state.open_db().map_err(|e| e.to_string())?;
+    let rows = db::list_asset_stores(&conn).map_err(|e| e.to_string())?;
+    let mut moved = 0usize;
+    for (id, kind, stored) in rows {
+        let Some(dir) = crate::classify::bucket_dir(&state.classify_root, &kind) else {
+            continue;
+        };
+        let current = stored_abs(state, &stored);
+        if current.starts_with(&dir) {
+            continue;
+        }
+        if !current.exists() {
+            continue;
+        }
+        let name = current
+            .file_name()
+            .map(|s| s.to_owned())
+            .unwrap_or_else(|| std::ffi::OsString::from(format!("{id}.bin")));
+        let dest = dir.join(name);
+        if dest != current {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            move_store_file(&current, &dest)?;
+        }
+        db::set_stored_path(&conn, &id, &dest.display().to_string()).map_err(|e| e.to_string())?;
+        moved += 1;
+        log::info!(
+            target: "inspirex",
+            "classify_move id={} kind={} to={}",
+            id,
+            kind,
+            dest.display()
+        );
+    }
+    if moved > 0 {
+        log::info!(
+            target: "inspirex",
+            "classify_move_done count={} root={}",
+            moved,
+            state.classify_root.display()
+        );
+    }
+    Ok(moved)
+}
+
+fn stored_abs(state: &AppState, stored: &str) -> PathBuf {
+    let path = PathBuf::from(stored);
+    if path.is_absolute() {
+        path
+    } else {
+        state.library_path.join(path)
+    }
+}
+
+fn move_store_file(from: &Path, to: &Path) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    if to.exists() {
+        return Err(format!("分类目录已有同名文件: {}", to.display()));
+    }
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let cross = err.raw_os_error() == Some(18);
+            if !cross {
+                return Err(err.to_string());
+            }
+            std::fs::copy(from, to).map_err(|e| e.to_string())?;
+            std::fs::remove_file(from).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
 }
 
 pub fn asset_abs_path(state: &AppState, asset_id: &str) -> Result<String, String> {

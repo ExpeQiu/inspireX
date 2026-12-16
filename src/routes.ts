@@ -1,8 +1,8 @@
 /** 浏览器主界面子页面路径（localhost:1420/…）。 */
 
-export type Mode = "browse" | "library" | "subscribe" | "subscribed" | "created" | "generate" | "settings" | "organize" | "collect";
+export type Mode = "browse" | "library" | "subscribe" | "subscribed" | "created" | "generate" | "settings" | "organize" | "collect" | "cloud";
 export type BrowseKind = "volumes" | "local" | "hub";
-export type AppModule = "library" | "organize" | "generate" | "collect" | "subscribe" | "settings";
+export type AppModule = "library" | "organize" | "generate" | "collect" | "cloud" | "subscribe" | "settings";
 export const ORGANIZE_DIMS = ["主体", "来源", "媒体类型", "格式", "画幅", "形态", "色系"] as const;
 export type OrganizeDim = (typeof ORGANIZE_DIMS)[number];
 
@@ -39,15 +39,17 @@ export const PATHS = {
   generatePrompt: "/generate/prompt",
   generateCreated: "/generate/created",
   collect: "/collect",
+  cloud: "/cloud",
   settings: "/settings",
   organize: "/organize",
 } as const;
 
-/** browse / library / subscribed / created / 文件夹都属素材管理。subscribe 是订阅配置；organize 是整理；generate 是 AI 生图；collect 是收藏；settings 独立。 */
+/** browse / library / subscribed / created / 文件夹都属素材管理。subscribe 是订阅配置；organize 是整理；generate 是 AI 生图；cloud 是云盘；collect 是收藏；settings 独立。 */
 export function appModule(mode: Mode): AppModule {
   if (mode === "generate") return "generate";
   if (mode === "settings") return "settings";
   if (mode === "organize") return "organize";
+  if (mode === "cloud") return "cloud";
   if (mode === "collect") return "collect";
   if (mode === "subscribe") return "subscribe";
   return "library";
@@ -80,7 +82,11 @@ function virtualRootOf(kind: BrowseKind): string | null {
 
 function queryOf(state: RouteState): string {
   const q = new URLSearchParams();
-  if (state.mode === "browse" && state.browsePath && !isVirtualBrowsePath(state.browsePath)) {
+  if (
+    (state.mode === "browse" || state.mode === "cloud") &&
+    state.browsePath &&
+    !isVirtualBrowsePath(state.browsePath)
+  ) {
     q.set("path", state.browsePath);
   }
   if (state.tagFilter) q.set("tag", state.tagFilter);
@@ -104,6 +110,7 @@ export function toHref(state: RouteState): string {
   if (state.mode === "subscribed") return `${PATHS.subscribed}${queryOf(state)}`;
   if (state.mode === "created") return `${PATHS.created}${queryOf(state)}`;
   if (state.mode === "collect") return `${PATHS.collect}${queryOf(state)}`;
+  if (state.mode === "cloud") return `${PATHS.cloud}${queryOf(state)}`;
   if (state.mode === "generate") {
     if (state.generateView === "prompt") {
       if (state.promptCategoryId) {
@@ -172,6 +179,9 @@ export function parseAppUrl(pathname: string, search: string): RouteState {
   }
   if (segs === PATHS.collect) {
     return { ...base, mode: "collect", browsePath: null };
+  }
+  if (segs === PATHS.cloud) {
+    return { ...base, mode: "cloud" };
   }
   const promptCatMatch = segs.match(/^\/generate\/prompt\/([^/]+)$/);
   if (promptCatMatch) {

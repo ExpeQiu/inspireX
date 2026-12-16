@@ -3,7 +3,7 @@
 
 use crate::browse::{
     add_index_root, add_local_index_root, clear_hub_root, copy_into_hub, ensure_readable,
-    ensure_under_kind, hub_status, is_kind_virtual_root, item_from_path, linked_source_roots,
+    ensure_under_kind, hub_status, is_kind_virtual_root, item_from_path,
     list_browse_for_kind, list_index_roots, list_local_index_roots,
     list_picker_dir as browse_list_picker_dir, matching_index_root, parse_browse_kind,
     read_primary_source, remove_index_root, remove_local_index_root, root_for_kind, set_hub_root,
@@ -574,6 +574,10 @@ pub fn organize_library(state: &AppState) -> Result<crate::organize::OrganizeRes
     crate::organize::organize_library(state)
 }
 
+pub fn organize_subjects_ai(state: &AppState) -> Result<crate::organize::OrganizeResult, String> {
+    crate::organize::organize_subjects_ai(state)
+}
+
 pub fn update_asset_meta(state: &AppState, meta: UpdateAssetMeta) -> Result<(), String> {
     if meta.asset_id.trim().is_empty() {
         return Err("assetId 为空".into());
@@ -772,6 +776,7 @@ struct AllLinkedArgs {
     tag: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    roots: Option<Vec<String>>,
 }
 
 fn marked_paths(state: &AppState, tag: &str) -> Vec<std::path::PathBuf> {
@@ -790,15 +795,17 @@ pub fn list_all_linked_media(
     tag: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    roots: Option<Vec<String>>,
 ) -> Result<ExternalListing, String> {
     let media_limit = limit.unwrap_or(72);
     let media_offset = offset.unwrap_or(0);
     let tag = tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let linked = crate::browse::linked_source_roots_filtered(roots.as_deref());
     if let Some(tag) = tag {
         let t0 = std::time::Instant::now();
         let mut seen = std::collections::HashSet::new();
         let mut media = Vec::new();
-        for (kind, root) in linked_source_roots() {
+        for (kind, root) in linked {
             if !root.exists() {
                 continue;
             }
@@ -846,6 +853,7 @@ pub fn list_all_linked_media(
     Ok(crate::browse::list_all_linked_media(
         media_limit,
         media_offset,
+        roots.as_deref(),
     ))
 }
 
@@ -1308,6 +1316,7 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             Ok(Value::Null)
         }
         "organize_library" => json_ok(organize_library(state)?),
+        "organize_subjects_ai" => json_ok(organize_subjects_ai(state)?),
         "import_files" => {
             let a: ImportFilesArgs = parse(&args)?;
             json_ok(import_paths(state, a.paths, a.folder_id)?)
@@ -1374,6 +1383,10 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             clear_hub_folder()?;
             Ok(Value::Null)
         }
+        "list_classify_folders" => {
+            crate::classify::ensure_buckets(&state.classify_root)?;
+            json_ok(crate::classify::list_folders(&state.classify_root))
+        }
         "get_primary_source" => json_ok(get_primary_source()),
         "set_primary_source" => {
             let a: PathArgs = parse(&args)?;
@@ -1410,7 +1423,7 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         }
         "list_all_linked_media" => {
             let a: AllLinkedArgs = parse(&args)?;
-            let listing = list_all_linked_media(state, a.tag, a.limit, a.offset)?;
+            let listing = list_all_linked_media(state, a.tag, a.limit, a.offset, a.roots)?;
             crate::thumb::spawn_warmup(
                 state.thumb_root(),
                 listing.media.iter().map(|m| m.path.clone()).collect(),
@@ -1515,6 +1528,11 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         "collect_url" => {
             let a: UrlArgs = parse(&args)?;
             json_ok(crate::collect::collect_url(state, &a.url)?)
+        }
+        "get_cloud_status" => json_ok(crate::cloud::cloud_status()),
+        "archive_to_cloud" => {
+            let a: CopyHubArgs = parse(&args)?;
+            json_ok(crate::cloud::archive_to_cloud(a.paths)?)
         }
         "set_ai_settings" => {
             let a: crate::aisettings::AiServicesPatch = parse(&args)?;

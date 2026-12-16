@@ -64,6 +64,7 @@ pub fn parse_browse_kind(kind: Option<&str>) -> &'static str {
     match kind.map(|s| s.trim()) {
         Some(k) if k.eq_ignore_ascii_case("local") => "local",
         Some(k) if k.eq_ignore_ascii_case("hub") => "hub",
+        Some(k) if k.eq_ignore_ascii_case("cloud") => "cloud",
         _ => "volumes",
     }
 }
@@ -539,6 +540,9 @@ pub fn list_browse_for_kind(
         }
         return Ok(listing);
     }
+    if kind == "cloud" {
+        crate::cloud::ensure_cloud_root()?;
+    }
     let root = root_for_kind(kind);
     let target = match path {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -572,6 +576,44 @@ pub fn linked_source_roots() -> Vec<(&'static str, PathBuf)> {
         }
     }
     out
+}
+
+/// `wanted` 为空表示不筛选。只保留已经关联、且路径与所选一致的根，避免扫到未绑定目录。
+pub fn linked_source_roots_filtered(wanted: Option<&[String]>) -> Vec<(&'static str, PathBuf)> {
+    let mut all = linked_source_roots();
+    if let Some(wanted) = wanted {
+        for raw in wanted {
+            let path = PathBuf::from(raw.trim());
+            if path.as_os_str().is_empty() || !crate::classify::is_classify_bucket(&path) {
+                continue;
+            }
+            if all.iter().any(|(_, existing)| same_path(existing, &path)) {
+                continue;
+            }
+            all.push(("classify", path));
+        }
+    }
+    select_linked_roots(all, wanted)
+}
+
+fn select_linked_roots(
+    all: Vec<(&'static str, PathBuf)>,
+    wanted: Option<&[String]>,
+) -> Vec<(&'static str, PathBuf)> {
+    let Some(wanted) = wanted else {
+        return all;
+    };
+    let wanted: Vec<String> = wanted
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    all.into_iter()
+        .filter(|(_, path)| wanted.iter().any(|w| same_path(path, Path::new(w))))
+        .collect()
 }
 
 fn should_skip_walk_dir(name: &str) -> bool {
@@ -628,8 +670,12 @@ fn collect_media_under(root: &Path, cap: usize) -> Vec<ExternalItem> {
 }
 
 /// 「全部素材」用：递归收集各来源链接图（不复制）。虚拟根本身只列索引目录，这里摊平媒体。
-pub fn list_all_linked_media(limit: usize, offset: usize) -> ExternalListing {
-    list_all_linked_media_from(linked_source_roots(), limit, offset)
+pub fn list_all_linked_media(
+    limit: usize,
+    offset: usize,
+    roots: Option<&[String]>,
+) -> ExternalListing {
+    list_all_linked_media_from(linked_source_roots_filtered(roots), limit, offset)
 }
 
 fn list_all_linked_media_from(
@@ -1145,6 +1191,7 @@ pub fn root_for_kind(kind: &str) -> PathBuf {
         "local" => PathBuf::from(LOCAL_VIRTUAL_ROOT),
         "volumes" => PathBuf::from(VOLUMES_VIRTUAL_ROOT),
         "hub" => default_hub_root(),
+        "cloud" => crate::cloud::cloud_root(),
         _ => default_browse_root(),
     }
 }
@@ -1676,6 +1723,12 @@ pub fn ensure_under_browse_root(path: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn ensure_under_kind(path: &Path, kind: &str) -> Result<PathBuf, String> {
+    if kind == "classify" {
+        if crate::classify::is_classify_bucket(path) {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!("不是分类目录: {}", path.display()));
+    }
     if kind == "hub" && !hub_is_bound() {
         return Err("尚未绑定中转站文件夹".into());
     }
@@ -1704,8 +1757,11 @@ pub fn ensure_readable(path: &Path) -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
+    if let Ok(p) = ensure_under_kind(path, "cloud") {
+        return Ok(p);
+    }
     Err(format!(
-        "仅允许浏览外置卷、本机目录或中转站，收到: {}",
+        "仅允许浏览外置卷、本机目录、中转站或云盘，收到: {}",
         path.display()
     ))
 }
@@ -1798,6 +1854,7 @@ mod tests {
         assert_eq!(parse_browse_kind(Some("LOCAL")), "local");
         assert_eq!(parse_browse_kind(Some("hub")), "hub");
         assert_eq!(parse_browse_kind(Some("HUB")), "hub");
+        assert_eq!(parse_browse_kind(Some("cloud")), "cloud");
         assert!(skip_local_entry("Library"));
         assert!(skip_local_entry("InspireX"));
         assert!(!skip_local_entry("Pictures"));
@@ -2135,6 +2192,30 @@ mod tests {
         assert_eq!(listing.total_media, 4, "{names:?}");
         assert!(!listing.truncated);
         assert!(listing.folders.is_empty());
+    }
+
+    #[test]
+    fn select_linked_roots_keeps_only_named_folders() {
+        let dir = tempdir().unwrap();
+        let album = dir.path().join("album");
+        let disk = dir.path().join("disk");
+        fs::create_dir(&album).unwrap();
+        fs::create_dir(&disk).unwrap();
+        let kept = select_linked_roots(
+            vec![("local", album.clone()), ("volumes", disk.clone())],
+            Some(&[album.display().to_string()]),
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "local");
+        assert!(same_path(&kept[0].1, &album));
+
+        let none = select_linked_roots(
+            vec![("local", album), ("volumes", disk.clone())],
+            Some(&[String::new()]),
+        );
+        assert!(none.is_empty());
+        let all = select_linked_roots(vec![("volumes", disk)], None);
+        assert_eq!(all.len(), 1);
     }
 
     #[test]

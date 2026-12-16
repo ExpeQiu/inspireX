@@ -13,6 +13,7 @@ import { convertFileSrc, hasTauriIpc, invoke, thumbSrc } from "./bridge";
 import { pickDirectory, pickFiles, splitPathList } from "./desktop";
 import { FolderPicker, type FolderPickerKind } from "./FolderPicker";
 import {
+  LinkedFolderFilterDialog,
   SourceFoldersDialog,
   type SourceFolderDraft,
   type SourceFolderKind,
@@ -239,6 +240,14 @@ type HubCopyResult = {
   dest: string;
   errors: string[];
 };
+type CloudStatus = { path: string; ready: boolean };
+type CloudArchiveResult = {
+  copied: number;
+  skipped: number;
+  dest: string;
+  errors: string[];
+  runId: string;
+};
 
 type OrganizeResult = {
   runId: string;
@@ -269,6 +278,10 @@ function organizeGroups(list: Asset[], dim: string, bucket: string | null) {
   return [...groups.entries()]
     .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], "zh"))
     .map(([label, items]) => ({ label, items }));
+}
+
+function contentTagText(tags: string[]): string {
+  return tags.filter((tag) => !tag.startsWith(ORGANIZE_PREFIX)).join(" · ");
 }
 
 function organizeTagText(tags: string[]): string {
@@ -482,6 +495,21 @@ function fmtSize(n?: number | null): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function classifyFolderName(path: string): string | null {
+  const parts = path.split("/").filter(Boolean);
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const parent = parts[i];
+    const name = parts[i + 1];
+    if (
+      (parent === "Inspirex" || parent === "classify") &&
+      (name === "收藏" || name === "AI创作" || name === "订阅")
+    ) {
+      return name;
+    }
+  }
+  return null;
+}
+
 function linkedSourceLabel(
   path: string,
   volumeRoots: PinnedFolder[],
@@ -489,6 +517,8 @@ function linkedSourceLabel(
   hubRoot: string,
 ): string {
   const p = path.replace(/\/$/, "");
+  const classified = classifyFolderName(p);
+  if (classified) return classified;
   const under = (root: string) => {
     const r = root.replace(/\/$/, "");
     return r !== "" && (p === r || p.startsWith(`${r}/`));
@@ -499,21 +529,70 @@ function linkedSourceLabel(
   return "链接";
 }
 
-function collectHost(url: string): string {
+const COLLECT_SOURCE_ORDER = ["xiaohongshu", "pinterest", "youtube", "bilibili"];
+
+function collectUrlHost(url: string): string {
   try {
-    const u = new URL(url);
-    const leaf = u.pathname.split("/").filter(Boolean).pop();
-    const label = leaf ? `${u.hostname}/${leaf}` : u.hostname;
-    return label.length > 36 ? `${label.slice(0, 34)}…` : label;
+    return new URL(url).hostname.replace(/^www\./, "").toLowerCase();
   } catch {
-    return url.slice(0, 36);
+    return "";
   }
 }
 
-function collectKindLabel(kind: string): string {
-  if (kind === "video") return "视频";
-  if (kind === "image") return "图片";
-  return "网页";
+/** 收藏侧栏按链接来源归类。已知站点用固定名称，其余用来源域名。 */
+function collectSourceOf(url: string): { key: string; label: string } {
+  const host = collectUrlHost(url);
+  const known: { key: string; label: string; hit: boolean }[] = [
+    {
+      key: "xiaohongshu",
+      label: "小红书",
+      hit:
+        host === "xhslink.com" ||
+        host.endsWith(".xhslink.com") ||
+        host === "xiaohongshu.com" ||
+        host.endsWith(".xiaohongshu.com") ||
+        host.endsWith(".xhscdn.com"),
+    },
+    {
+      key: "pinterest",
+      label: "Pinterest",
+      hit: host === "pinterest.com" || host.endsWith(".pinterest.com") || host === "pin.it",
+    },
+    {
+      key: "youtube",
+      label: "YouTube",
+      hit:
+        host === "youtube.com" ||
+        host.endsWith(".youtube.com") ||
+        host === "youtu.be" ||
+        host === "youtube-nocookie.com",
+    },
+    {
+      key: "bilibili",
+      label: "B站",
+      hit: host === "bilibili.com" || host.endsWith(".bilibili.com") || host === "b23.tv",
+    },
+  ];
+  const found = known.find((s) => s.hit);
+  if (found) return { key: found.key, label: found.label };
+  return { key: host || "other", label: host || "其他" };
+}
+
+function collectSourceGroups(rows: CollectArchive[]): { key: string; label: string; count: number }[] {
+  const map = new Map<string, { key: string; label: string; count: number }>();
+  for (const row of rows) {
+    const src = collectSourceOf(row.url);
+    const cur = map.get(src.key);
+    if (cur) cur.count += 1;
+    else map.set(src.key, { key: src.key, label: src.label, count: 1 });
+  }
+  const rank = (key: string) => {
+    const i = COLLECT_SOURCE_ORDER.indexOf(key);
+    return i === -1 ? COLLECT_SOURCE_ORDER.length : i;
+  };
+  return [...map.values()].sort(
+    (a, b) => rank(a.key) - rank(b.key) || a.label.localeCompare(b.label, "zh"),
+  );
 }
 
 function sourceKindLabel(kind?: string | null): string {
@@ -569,6 +648,48 @@ function jobStatusLabel(status: string): string {
 function fileBaseName(path: string): string {
   const parts = path.replace(/\\/g, "/").split("/");
   return parts[parts.length - 1] || path;
+}
+
+function MediaSearch({
+  query,
+  onQuery,
+  onSubmit,
+  busy,
+  placeholder,
+  useClip,
+  onUseClip,
+  submitLabel,
+}: {
+  query: string;
+  onQuery: (value: string) => void;
+  onSubmit: () => void;
+  busy: boolean;
+  placeholder: string;
+  useClip: boolean;
+  onUseClip: (value: boolean) => void;
+  submitLabel: string;
+}) {
+  return (
+    <div className="media-search">
+      <input
+        value={query}
+        onChange={(e) => onQuery(e.target.value)}
+        onKeyDown={(e) => e.key === "Enter" && onSubmit()}
+        placeholder={placeholder}
+      />
+      <label className="clip-toggle">
+        <input
+          type="checkbox"
+          checked={useClip}
+          onChange={(e) => onUseClip(e.target.checked)}
+        />
+        CLIP
+      </label>
+      <button type="button" onClick={onSubmit} disabled={busy}>
+        {submitLabel}
+      </button>
+    </div>
+  );
 }
 
 const aspectCache = new Map<string, string>();
@@ -829,14 +950,18 @@ export default function App() {
   });
   const toggleNav = (key: string) =>
     setNavOpen((cur) => ({ ...cur, [key]: !cur[key] }));
-  const [lastNavModule, setLastNavModule] = useState<"library" | "generate" | "collect" | "subscribe">(
+  const [lastNavModule, setLastNavModule] = useState<
+    "library" | "generate" | "collect" | "cloud" | "subscribe"
+  >(
     appModule(boot.mode) === "generate"
       ? "generate"
-      : appModule(boot.mode) === "collect"
-        ? "collect"
-        : appModule(boot.mode) === "subscribe"
-          ? "subscribe"
-          : "library",
+      : appModule(boot.mode) === "cloud"
+        ? "cloud"
+        : appModule(boot.mode) === "collect"
+          ? "collect"
+          : appModule(boot.mode) === "subscribe"
+            ? "subscribe"
+            : "library",
   );
   const [generateView, setGenerateView] = useState<GenerateView>(
     boot.mode === "generate" ? boot.generateView ?? "generate" : "generate",
@@ -874,6 +999,7 @@ export default function App() {
   const [browseSelected, setBrowseSelected] = useState<Set<string>>(() => new Set());
 
   const [sources, setSources] = useState<Source[]>([]);
+  const [sourceFormOpen, setSourceFormOpen] = useState(false);
   const [sourceName, setSourceName] = useState("");
   const [sourceUrl, setSourceUrl] = useState("");
   const [sourceKind, setSourceKind] = useState<"rss" | "url_list" | "html_page">("rss");
@@ -881,7 +1007,7 @@ export default function App() {
   const [sourceFilterId, setSourceFilterId] = useState<string | null>(null);
   const [collectUrl, setCollectUrl] = useState("");
   const [collects, setCollects] = useState<CollectArchive[]>([]);
-  const [collectFilterId, setCollectFilterId] = useState<string | null>(null);
+  const [collectSource, setCollectSource] = useState<string | null>(null);
   const pinterestWatch = isPinterestUrl(sourceUrl);
 
   const [genJobs, setGenJobs] = useState<GenJob[]>([]);
@@ -913,6 +1039,7 @@ export default function App() {
   const [localRoot, setLocalRoot] = useState(LOCAL_VIRTUAL);
   const [localRoots, setLocalRoots] = useState<PinnedFolder[]>([]);
   const [hubRoot, setHubRoot] = useState("");
+  const [cloudPath, setCloudPath] = useState("");
   const [hubSuggestions, setHubSuggestions] = useState<HubSuggestion[]>([]);
   const [browsePath, setBrowsePath] = useState<string | null>(boot.browsePath);
   const [listing, setListing] = useState<ExternalListing | null>(null);
@@ -927,14 +1054,23 @@ export default function App() {
   const [pathDraft, setPathDraft] = useState("");
   const [folderPicker, setFolderPicker] = useState<FolderPickerState | null>(null);
   const [sourceEditor, setSourceEditor] = useState<SourceFolderDraft[] | null>(null);
+  const [linkedFolderFilter, setLinkedFolderFilter] = useState<string[] | null>(null);
+  const [showLinkedFolders, setShowLinkedFolders] = useState(false);
+  const [folderFilterDraft, setFolderFilterDraft] = useState<string[] | null>(null);
+  const [folderFilterRows, setFolderFilterRows] = useState<SourceFolderDraft[]>([]);
+  const [classifyFolders, setClassifyFolders] = useState<SourceFolderDraft[]>([]);
   const [sidebarHidden, setSidebarHidden] = useState<Set<string>>(() => loadSidebarHidden());
   const listingRef = useRef<ExternalListing | null>(null);
   listingRef.current = listing;
   const [libraryMedia, setLibraryMedia] = useState<ExternalItem[]>([]);
   const [libraryMediaTruncated, setLibraryMediaTruncated] = useState(false);
   const [libraryMediaTotal, setLibraryMediaTotal] = useState(0);
+  const [libraryPaging, setLibraryPaging] = useState(false);
   const libraryMediaRef = useRef<ExternalItem[]>([]);
   libraryMediaRef.current = libraryMedia;
+  const libraryPagingRef = useRef(false);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const libraryLoadSentinelRef = useRef<HTMLDivElement | null>(null);
   const browseAnchorRef = useRef<string | null>(null);
   const tagFilterRef = useRef<string | null>(null);
   tagFilterRef.current = tagFilter;
@@ -945,6 +1081,38 @@ export default function App() {
   const browseRoot = browseRootOf(browseKind, volumesRoot, localRoot, hubRoot);
   const sourceLabel = sourceLabelOf(browseKind);
   const hubBound = Boolean(hubRoot);
+  const linkedSourceFolders = useMemo(() => {
+    const rows: { name: string; path: string; kind: BrowseKind; label: string }[] = [
+      ...localRoots.map((r) => ({
+        name: r.name,
+        path: r.path,
+        kind: "local" as const,
+        label: "本地库",
+      })),
+      ...volumeRoots.map((r) => ({
+        name: r.name,
+        path: r.path,
+        kind: "volumes" as const,
+        label: "外置卷",
+      })),
+    ];
+    if (hubRoot) {
+      rows.push({
+        name: folderNameFromPath(hubRoot),
+        path: hubRoot,
+        kind: "hub",
+        label: "中转站",
+      });
+    }
+    return rows;
+  }, [localRoots, volumeRoots, hubRoot]);
+  const linkedFoldersView =
+    showLinkedFolders &&
+    mode === "library" &&
+    !viewFolderId &&
+    folderId === null &&
+    !tagFilter &&
+    !colorFilter;
   const detailOpen = Boolean(picked || selected);
   const routeHref = toHref({
     mode,
@@ -998,6 +1166,8 @@ export default function App() {
       setLastNavModule("generate");
     } else if (mode === "collect") {
       setLastNavModule("collect");
+    } else if (mode === "cloud") {
+      setLastNavModule("cloud");
     } else if (mode === "subscribe") {
       setLastNavModule("subscribe");
     }
@@ -1216,12 +1386,14 @@ export default function App() {
         tag: tagFilter,
         limit: BROWSE_PAGE_SIZE,
         offset,
+        roots: linkedFolderFilter ?? undefined,
       });
       const mediaShown = append
         ? libraryMediaRef.current.length + linked.media.length
         : linked.media.length;
+      const more = linked.truncated && !(append && linked.media.length === 0);
       setLibraryMedia((cur) => (append ? [...cur, ...linked.media] : linked.media));
-      setLibraryMediaTruncated(linked.truncated);
+      setLibraryMediaTruncated(more);
       setLibraryMediaTotal(linked.totalMedia);
       console.info("[inspirex]", {
         event: "library_all_sources",
@@ -1229,12 +1401,19 @@ export default function App() {
         media: mediaShown,
         total_media: linked.totalMedia,
         tag: tagFilter,
+        roots: linkedFolderFilter?.length ?? 0,
         append,
       });
       if (!append) {
+        const scope = linkedFolderFilter?.length
+          ? `筛选 ${linkedFolderFilter.length} 个文件夹 · `
+          : tagFilter
+            ? `标签 · ${tagFilter} · `
+            : "全部素材 · ";
         setStatus(
-          (tagFilter ? `标签 · ${tagFilter} · ` : "全部素材 · ") +
-            `入库 ${assetN} · 链接 ${linked.totalMedia}` +
+          scope +
+            (linkedFolderFilter?.length ? "" : `入库 ${assetN} · `) +
+            `链接 ${linked.totalMedia}` +
             (linked.truncated ? `（已显示 ${linked.media.length}）` : "") +
             "（外置卷/本地库/中转站不另存副本）",
         );
@@ -1247,7 +1426,7 @@ export default function App() {
       }
       console.warn("[inspirex]", { event: "library_linked_fail", err: String(e) });
     }
-  }, [folderId, tagFilter, colorFilter]);
+  }, [folderId, tagFilter, colorFilter, linkedFolderFilter]);
 
   const refreshFolders = useCallback(async () => {
     const folds = await invoke<Folder[]>("list_folders");
@@ -1329,13 +1508,13 @@ export default function App() {
     setAssets(list);
   }, [tagFilter]);
 
-  const refreshCollect = useCallback(async (ref?: string | null) => {
+  const refreshCollect = useCallback(async () => {
     const [lib, rows, list] = await Promise.all([
       invoke<LibraryInfo>("get_library_info"),
       invoke<CollectArchive[]>("list_collects", { limit: 100 }),
       invoke<Asset[]>("list_assets", {
         sourceKind: "collect",
-        sourceRef: ref ?? null,
+        sourceRef: null,
         limit: 400,
       }),
     ]);
@@ -1343,6 +1522,20 @@ export default function App() {
     setCollects(rows);
     setAssets(list);
   }, []);
+
+  const collectSourceIds = useMemo(() => {
+    if (!collectSource) return null;
+    return new Set(
+      collects.filter((c) => collectSourceOf(c.url).key === collectSource).map((c) => c.id),
+    );
+  }, [collects, collectSource]);
+
+  const collectAssets = useMemo(() => {
+    if (!collectSourceIds) return assets;
+    return assets.filter((a) => a.sourceRef != null && collectSourceIds.has(a.sourceRef));
+  }, [assets, collectSourceIds]);
+
+  const collectGroups = useMemo(() => collectSourceGroups(collects), [collects]);
 
   const refreshGenerateResults = useCallback(async (ref?: string | null) => {
     const [lib, folds, jobs, tagList] = await Promise.all([
@@ -1514,6 +1707,59 @@ export default function App() {
     }
   }, [browseKind, sourceLabel, loadHubStatus]);
 
+  const refreshCloud = useCallback(async (path?: string | null) => {
+    setBusy(true);
+    try {
+      const status = await invoke<CloudStatus>("get_cloud_status");
+      setCloudPath(status.path);
+      const target = path && path.length > 0 ? path : status.path;
+      const data = await invoke<ExternalListing>("list_browse_dir", {
+        path: target,
+        kind: "cloud",
+        limit: BROWSE_PAGE_SIZE,
+        offset: 0,
+      });
+      setListing({ ...data, path: target });
+      setBrowseError(null);
+    } catch (e) {
+      setListing(null);
+      setBrowseError(e instanceof Error ? e.message : String(e));
+      setStatus(`云盘不可用: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const archiveToCloud = useCallback(
+    async (paths: string[]) => {
+      const unique = [...new Set(paths.map((p) => p.trim()).filter(Boolean))];
+      if (unique.length === 0) {
+        setStatus("请先勾选素材");
+        return;
+      }
+      setBusy(true);
+      setStatus("正在克隆原文件到云盘…");
+      try {
+        const result = await invoke<CloudArchiveResult>("archive_to_cloud", { paths: unique });
+        const err = result.errors[0] ? ` · ${result.errors[0]}` : "";
+        console.info("[inspirex]", {
+          event: "cloud_archive",
+          run_id: result.runId,
+          copied: result.copied,
+          skipped: result.skipped,
+          dest: result.dest,
+        });
+        setStatus(`云盘已克隆 ${result.copied}，跳过 ${result.skipped}${err}`);
+        if (mode === "cloud") await refreshCloud(browsePath);
+      } catch (e) {
+        setStatus(`存档到云盘失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [browsePath, mode, refreshCloud],
+  );
+
   const applyFinderTagToSelection = useCallback(
     async (tag: FinderTag, remove = false) => {
       if (mode === "browse" || (mode === "library" && (browseSelected.size > 0 || picked))) {
@@ -1672,9 +1918,30 @@ export default function App() {
   }, [browsePath, busy, refreshBrowse]);
 
   const loadMoreLibrary = useCallback(() => {
-    if (!libraryMediaTruncated || busy) return;
-    refreshLibrary(true).catch((e) => setStatus(String(e)));
+    if (!libraryMediaTruncated || busy || libraryPagingRef.current) return;
+    libraryPagingRef.current = true;
+    setLibraryPaging(true);
+    refreshLibrary(true)
+      .catch((e) => setStatus(String(e)))
+      .finally(() => {
+        libraryPagingRef.current = false;
+        setLibraryPaging(false);
+      });
   }, [libraryMediaTruncated, busy, refreshLibrary]);
+
+  useEffect(() => {
+    const sentinel = libraryLoadSentinelRef.current;
+    const root = mainRef.current;
+    if (!sentinel || !libraryMediaTruncated || libraryPaging) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) loadMoreLibrary();
+      },
+      { root, rootMargin: "360px 0px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [libraryMediaTruncated, libraryPaging, loadMoreLibrary]);
 
   useEffect(() => {
     invoke<Tag[]>("list_tags")
@@ -1751,35 +2018,66 @@ export default function App() {
       .catch(() => setPickedTags([]));
   }, [picked]);
 
+  const [organizeAction, setOrganizeAction] = useState<"" | "rules" | "ai">("");
+
+  const applyOrganizeList = async () => {
+    const [lib, list, tagList] = await Promise.all([
+      invoke<LibraryInfo>("get_library_info"),
+      invoke<Asset[]>("list_assets", { limit: 2000 }),
+      invoke<Tag[]>("list_tags"),
+    ]);
+    setInfo(lib);
+    setAssets(list);
+    setTags(tagList);
+    setLibraryMedia([]);
+    setLibraryMediaTruncated(false);
+    setLibraryMediaTotal(0);
+    setSelected((cur) => (cur ? list.find((asset) => asset.id === cur.id) ?? null : null));
+  };
+
   const refreshOrganize = useCallback(async () => {
     setBusy(true);
-    setStatus("正在归类…未能从文字判断的图片会交给已配置的视觉模型");
+    setOrganizeAction("rules");
+    setStatus("正在按规则归类…");
     try {
       const result = await invoke<OrganizeResult>("organize_library");
-      const [lib, list, tagList] = await Promise.all([
-        invoke<LibraryInfo>("get_library_info"),
-        invoke<Asset[]>("list_assets", { limit: 2000 }),
-        invoke<Tag[]>("list_tags"),
-      ]);
-      setInfo(lib);
-      setAssets(list);
-      setTags(tagList);
-      setLibraryMedia([]);
-      setLibraryMediaTruncated(false);
-      setLibraryMediaTotal(0);
-      setSelected((cur) => (cur ? list.find((asset) => asset.id === cur.id) ?? null : null));
+      await applyOrganizeList();
       console.info("[inspirex]", {
         event: "organize_done",
         run_id: result.runId,
         scanned: result.scanned,
         tagged: result.tagged,
-        ai_used: result.aiUsed ?? 0,
       });
-      const aiHint = result.aiUsed ? ` · AI 看图 ${result.aiUsed} 张` : "";
-      setStatus(`已归类 ${result.tagged} 张${aiHint} · run_id=${result.runId}`);
+      setStatus(`已归类 ${result.tagged} 张 · run_id=${result.runId}`);
     } catch (e) {
       setStatus(`归类失败: ${e}`);
     } finally {
+      setOrganizeAction("");
+      setBusy(false);
+    }
+  }, []);
+
+  const organizeWithAi = useCallback(async () => {
+    setBusy(true);
+    setOrganizeAction("ai");
+    setStatus("AI 正在看图，按主体打标签…");
+    try {
+      const result = await invoke<OrganizeResult>("organize_subjects_ai");
+      await applyOrganizeList();
+      console.info("[inspirex]", {
+        event: "organize_ai_done",
+        run_id: result.runId,
+        scanned: result.scanned,
+        tagged: result.tagged,
+        ai_used: result.aiUsed ?? 0,
+      });
+      setStatus(
+        `已打标 ${result.tagged} 张 · 看图 ${result.aiUsed ?? 0} 张 · run_id=${result.runId}`,
+      );
+    } catch (e) {
+      setStatus(`AI打标失败: ${e}`);
+    } finally {
+      setOrganizeAction("");
       setBusy(false);
     }
   }, []);
@@ -1800,6 +2098,7 @@ export default function App() {
     }
     if (mode === "subscribe") {
       refreshSources().catch((e) => setStatus(String(e)));
+      refreshSubscribeResults(sourceFilterId).catch((e) => setStatus(String(e)));
       return;
     }
     if (mode === "subscribed") {
@@ -1808,7 +2107,11 @@ export default function App() {
       return;
     }
     if (mode === "collect") {
-      refreshCollect(collectFilterId).catch((e) => setStatus(String(e)));
+      refreshCollect().catch((e) => setStatus(String(e)));
+      return;
+    }
+    if (mode === "cloud") {
+      refreshCloud(browsePath).catch((e) => setStatus(String(e)));
       return;
     }
     if (mode === "settings" || mode === "organize") return;
@@ -1829,15 +2132,13 @@ export default function App() {
     }
     refreshBrowse(browsePath).catch((e) => setStatus(String(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅随导航/筛选变化加载，避免死循环
-  }, [mode, generateView, folderId, tagFilter, colorFilter, browsePath, browseKind, sourceFilterId, genFilterId, viewFolderId, collectFilterId, refreshCollect]);
+  }, [mode, generateView, folderId, tagFilter, colorFilter, browsePath, browseKind, sourceFilterId, genFilterId, viewFolderId, refreshCollect, refreshCloud, linkedFolderFilter]);
 
   useEffect(() => {
     if (mode !== "subscribe" && mode !== "subscribed") return;
     const tick = window.setInterval(() => {
       refreshSources().catch(() => {});
-      if (mode === "subscribed") {
-        refreshSubscribeResults(sourceFilterId).catch(() => {});
-      }
+      refreshSubscribeResults(sourceFilterId).catch(() => {});
     }, 15000);
     return () => window.clearInterval(tick);
   }, [mode, sourceFilterId, refreshSources, refreshSubscribeResults]);
@@ -2082,31 +2383,6 @@ export default function App() {
     await copyIntoHubFromPaths(paths);
   };
 
-  const onImport = async () => {
-    setBusy(true);
-    setStatus("选择图片…");
-    try {
-      const pickedFiles = await pickFiles([
-        "png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "m4v", "webm", "mkv",
-      ]);
-      if (!pickedFiles.ok) {
-        setBusy(false);
-        if (pickedFiles.reason === "need-path") {
-          setPathAsk("files");
-          setPathDraft("");
-          setStatus("桌面对话框不可用，请粘贴图片/视频的绝对路径后点确定");
-          return;
-        }
-        setStatus("");
-        return;
-      }
-      await importPathsToLibrary(pickedFiles.paths);
-    } catch (e) {
-      setStatus(`导入失败: ${e}`);
-      setBusy(false);
-    }
-  };
-
   const onAddDisplayFolder = () => {
     if (mode === "library") {
       void openSourceEditor();
@@ -2176,6 +2452,79 @@ export default function App() {
     });
     setSourceEditor(rows);
     setStatus("");
+  };
+
+  const loadClassifyFolders = useCallback(async () => {
+    const listed = await invoke<{ name: string; path: string }[]>("list_classify_folders");
+    const rows: SourceFolderDraft[] = listed.map((row) => ({
+      name: row.name,
+      path: row.path,
+      kind: "classify",
+      primary: false,
+    }));
+    setClassifyFolders(rows);
+    console.info("[inspirex]", {
+      event: "classify_folders",
+      root: rows[0]?.path.replace(/\/[^/]+$/, "") ?? "",
+      folders: rows.map((row) => row.path),
+    });
+    return rows;
+  }, []);
+
+  const filterRowsFrom = (classify: SourceFolderDraft[]) => {
+    const linked = buildSourceDraft("").filter(
+      (row) => !classify.some((item) => sameFolderPath(item.path, row.path)),
+    );
+    return [...classify, ...linked];
+  };
+
+  const openLinkedFolderFilter = () => {
+    const open = (classify: SourceFolderDraft[]) => {
+      const rows = filterRowsFrom(classify);
+      const defaults = classify.map((row) => row.path);
+      const current = linkedFolderFilter ?? (defaults.length > 0 ? defaults : rows.map((row) => row.path));
+      console.info("[inspirex]", {
+        event: "library_folder_filter_open",
+        folders: rows.length,
+        selected: current.length,
+        classify: defaults,
+      });
+      setFolderFilterRows(rows);
+      setFolderFilterDraft(current);
+    };
+    if (classifyFolders.length > 0) {
+      open(classifyFolders);
+      return;
+    }
+    loadClassifyFolders()
+      .then(open)
+      .catch((err) => setStatus(String(err)));
+  };
+
+  const applyLinkedFolderFilter = () => {
+    const rows = folderFilterRows.length > 0 ? folderFilterRows : filterRowsFrom(classifyFolders);
+    const picked = (folderFilterDraft ?? []).filter((p) =>
+      rows.some((r) => sameFolderPath(r.path, p)),
+    );
+    if (picked.length === 0) {
+      setStatus("请至少勾选一个文件夹");
+      return;
+    }
+    const narrowed = picked.length < rows.length;
+    setLinkedFolderFilter(narrowed ? picked : null);
+    setFolderFilterDraft(null);
+    console.info("[inspirex]", {
+      event: "library_folder_filter",
+      selected: picked.length,
+      folders: rows.length,
+      narrowed,
+    });
+  };
+
+  const clearLinkedFolderFilter = () => {
+    setLinkedFolderFilter(null);
+    setFolderFilterDraft(null);
+    console.info("[inspirex]", { event: "library_folder_filter_clear" });
   };
 
   const appendSourceFolder = (rawPath: string) => {
@@ -2331,49 +2680,81 @@ export default function App() {
   };
 
   const onSearch = async () => {
-    if (mode === "browse") {
+    if (mode === "browse" || mode === "cloud") {
       const q = query.trim().toLowerCase();
-      if (!listing) return;
       if (!q) {
-        await refreshBrowse(browsePath);
+        if (mode === "cloud") await refreshCloud(browsePath);
+        else await refreshBrowse(browsePath);
         return;
       }
+      if (!listing) return;
       const media = listing.media.filter((m) => m.name.toLowerCase().includes(q));
       const foldersFiltered = listing.folders.filter(
-        (f) => !sidebarHidden.has(f.path) && f.name.toLowerCase().includes(q),
+        (f) => (mode === "cloud" || !sidebarHidden.has(f.path)) && f.name.toLowerCase().includes(q),
       );
       setListing({ ...listing, media, folders: foldersFiltered, totalMedia: media.length });
-      setStatus(`当前目录筛选「${query}」· ${media.length} 媒体`);
+      setStatus(
+        mode === "cloud"
+          ? `云盘筛选「${query}」· ${foldersFiltered.length + media.length} 项`
+          : `当前目录筛选「${query}」· ${media.length} 媒体`,
+      );
+      return;
+    }
+    if (mode === "generate" && generateView === "prompt") {
+      const q = query.trim();
+      setStatus(
+        q
+          ? `搜索「${q}」· ${visiblePromptPresets.length} 条提示词`
+          : `常用 prompt · ${visiblePromptPresets.length} 条`,
+      );
       return;
     }
     setBusy(true);
     setColorFilter(null);
     setTagFilter(null);
     try {
-      if (inCreated && !query.trim()) {
-        await refreshCreatedResults();
-        return;
-      }
-      if (inSubscribed && !query.trim()) {
-        await refreshSubscribeResults(sourceFilterId);
-        return;
+      if (!query.trim()) {
+        if (mode === "organize") {
+          await applyOrganizeList();
+          setStatus("已显示全部入库图片");
+          return;
+        }
+        if (mode === "collect") {
+          await refreshCollect();
+          return;
+        }
+        if (mode === "subscribe" || inSubscribed) {
+          await refreshSubscribeResults(sourceFilterId);
+          return;
+        }
+        if (mode === "generate" || inCreated) {
+          if (inCreated || generateView === "created") await refreshCreatedResults();
+          else await refreshGenerateResults(genFilterId);
+          return;
+        }
       }
       const list = await invoke<Asset[]>("search_assets", {
         query: {
           text: query || null,
-          folderId: inCreated || inSubscribed ? null : folderId,
+          folderId: inCreated || inSubscribed || mode !== "library" ? null : folderId,
           useClip,
           limit: 100,
         },
       });
-      const shown = inCreated
-        ? list.filter((a) => a.sourceKind === "ai")
-        : inSubscribed
+      const shown = inCreated || (mode === "generate" && generateView !== "prompt")
+        ? list.filter((a) => a.sourceKind === "ai" && (generateView === "created" || inCreated || !genFilterId || a.sourceRef === genFilterId))
+        : mode === "subscribe" || inSubscribed
           ? list.filter(
               (a) =>
                 (a.sourceKind === "web" || a.sourceKind === "plugin") &&
                 (!sourceFilterId || a.sourceRef === sourceFilterId),
             )
+          : mode === "collect"
+            ? list.filter((a) => {
+                if (a.sourceKind !== "collect") return false;
+                if (!collectSource) return true;
+                return Boolean(a.sourceRef && collectSourceIds?.has(a.sourceRef));
+              })
           : list;
       if (inCreated || inSubscribed) {
         setLibraryMedia([]);
@@ -3073,9 +3454,13 @@ export default function App() {
   }, [mode, generateView, refreshVpromptStatus, onSyncVprompt]);
 
   const visiblePromptPresets = useMemo(() => {
-    if (!promptCategoryId) return promptPresets;
-    return promptPresets.filter((p) => p.categoryId === promptCategoryId);
-  }, [promptPresets, promptCategoryId]);
+    const base = !promptCategoryId
+      ? promptPresets
+      : promptPresets.filter((p) => p.categoryId === promptCategoryId);
+    const q = query.trim().toLowerCase();
+    if (!q || mode !== "generate" || generateView !== "prompt") return base;
+    return base.filter((p) => `${p.name}\n${p.body}`.toLowerCase().includes(q));
+  }, [promptPresets, promptCategoryId, query, mode, generateView]);
 
   const importableJob = useMemo(() => {
     const selected = genJobs.find((j) => j.id === genFilterId);
@@ -3303,14 +3688,22 @@ export default function App() {
       return `分类 · ${f?.name ?? ""} · ${n} 项（不复制原文件）`;
     }
     if (mode === "subscribe") {
-      return `订阅配置 · ${sources.length} 条 · 入库后在素材库「订阅源」查看`;
+      if (sourceFormOpen) return `订阅配置 · ${sources.length} 条`;
+      const src = sourceFilterId ? sources.find((s) => s.id === sourceFilterId) : null;
+      return `订阅${src ? ` · ${src.name}` : ""} · 入库 ${assets.length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}`;
     }
     if (mode === "subscribed") {
       const src = sourceFilterId ? sources.find((s) => s.id === sourceFilterId) : null;
       return `订阅源${src ? ` · ${src.name}` : ""} · 入库 ${assets.length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
     }
+    if (mode === "cloud") {
+      const n = (listing?.media.length ?? 0) + (listing?.folders.length ?? 0);
+      return `云盘 · ${n} 项 · ${cloudPath || "…"} · 同步在百度网盘客户端配置`;
+    }
     if (mode === "collect") {
-      return `收藏 · 存档 ${collects.length} 次 · 素材 ${assets.length}`;
+      const src = collectGroups.find((g) => g.key === collectSource);
+      const scope = src ? ` · ${src.label}` : "";
+      return `收藏${scope} · 存档 ${src ? src.count : collects.length} 次 · 素材 ${collectAssets.length}`;
     }
     if (mode === "settings") {
       return "AI 服务 · 文本 / 图片 / 视频";
@@ -3372,14 +3765,21 @@ export default function App() {
     colorFilter,
     sources.length,
     sourceFilterId,
+    sourceFormOpen,
     libraryMediaTotal,
     assets.length,
+    collects.length,
+    collectSource,
+    collectAssets.length,
     generateView,
     promptPresets.length,
     promptCategories,
     promptCategoryId,
     organizeDim,
     organizeBucket,
+    cloudPath,
+    listing?.media.length,
+    listing?.folders.length,
   ]);
 
   const currentModule = appModule(mode);
@@ -3390,7 +3790,9 @@ export default function App() {
         ? "generate"
         : currentModule === "collect"
           ? "collect"
-          : currentModule === "subscribe"
+          : currentModule === "cloud"
+            ? "cloud"
+            : currentModule === "subscribe"
             ? "subscribe"
             : currentModule === "organize"
               ? "organize"
@@ -3494,10 +3896,10 @@ export default function App() {
     setStatus("收藏中…");
     try {
       const row = await invoke<CollectArchive>("collect_url", { url });
-      setCollectFilterId(row.id);
+      setCollectSource(collectSourceOf(row.url).key);
       const err = row.error ? ` · ${row.error}` : "";
       setStatus(`入库 ${row.imported}，跳过重复 ${row.skipped}${err}`);
-      await refreshCollect(row.id);
+      await refreshCollect();
     } catch (e) {
       setStatus(`收藏失败: ${e}`);
     } finally {
@@ -3531,6 +3933,24 @@ export default function App() {
     organizeDim,
     organizeBucket,
   });
+
+  const goCloudModule = (e: MouseEvent<HTMLAnchorElement>) => {
+    spaNav(e, () => {
+      if (mode === "cloud") return;
+      console.info("[inspirex]", { event: "module_switch", module: "cloud" });
+      setMode("cloud");
+      setBrowsePath(null);
+      setViewFolderId(null);
+      setSelected(null);
+      setPicked(null);
+      setPickedGen(null);
+      setTagFilter(null);
+      setColorFilter(null);
+      setBrowseSelected(new Set());
+      setLibSelected(new Set());
+      setStatus("");
+    });
+  };
 
   const goCollectModule = (e: MouseEvent<HTMLAnchorElement>) => {
     spaNav(e, () => {
@@ -3601,15 +4021,50 @@ export default function App() {
         </>
         ) : sidebarModule === "library" ? (
         <>
+        <button
+          type="button"
+          className={`nav-item ${linkedFoldersView ? "active" : ""}`}
+          onClick={() => {
+            setShowLinkedFolders(true);
+            setMode("library");
+            setViewFolderId(null);
+            setPicked(null);
+            setSelected(null);
+            setFolderId(null);
+            setTagFilter(null);
+            setColorFilter(null);
+            setQuery("");
+            setStatus(
+              linkedSourceFolders.length
+                ? `文件夹 · ${linkedSourceFolders.length} 个已关联目录`
+                : "还没有关联文件夹",
+            );
+            console.info("[inspirex]", {
+              event: "library_folders",
+              count: linkedSourceFolders.length,
+            });
+          }}
+        >
+          文件夹
+          {linkedSourceFolders.length > 0 ? (
+            <span className="nav-count">{linkedSourceFolders.length}</span>
+          ) : null}
+        </button>
         <a
           className={`nav-item ${
-            mode === "library" && !viewFolderId && folderId === null && !tagFilter && !colorFilter
+            mode === "library" &&
+            !linkedFoldersView &&
+            !viewFolderId &&
+            folderId === null &&
+            !tagFilter &&
+            !colorFilter
               ? "active"
               : ""
           }`}
           href={PATHS.library}
           onClick={(e) =>
             spaNav(e, () => {
+              setShowLinkedFolders(false);
               setMode("library");
               setViewFolderId(null);
               setPicked(null);
@@ -3774,6 +4229,13 @@ export default function App() {
           }
         >
           AI创作
+        </a>
+        <a
+          className={`nav-item ${mode === "collect" && !viewFolderId ? "active" : ""}`}
+          href={PATHS.collect}
+          onClick={goCollectModule}
+        >
+          收藏
         </a>
         </NavSection>
 
@@ -4042,30 +4504,66 @@ export default function App() {
         </>
         ) : sidebarModule === "subscribe" ? (
         <>
-          <a className="nav-item active" href={PATHS.subscribe}>
-            订阅配置
-          </a>
-          <p className="hint">登记 RSS、公开网页或 Pinterest 看板。入库图片在素材库「来源 / 订阅源」里看。</p>
+          <button
+            type="button"
+            className={`nav-item ${!sourceFormOpen && !sourceFilterId ? "active" : ""}`}
+            onClick={() => {
+              setSourceFormOpen(false);
+              setSourceFilterId(null);
+              setSelected(null);
+              setPicked(null);
+            }}
+          >
+            全部
+          </button>
+          {sources.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              className={`nav-item ${!sourceFormOpen && sourceFilterId === s.id ? "active" : ""}`}
+              title={s.url}
+              onClick={() => {
+                setSourceFormOpen(false);
+                setSourceFilterId(s.id);
+                setSelected(null);
+                setPicked(null);
+              }}
+            >
+              {s.name}
+            </button>
+          ))}
+          {sources.length === 0 ? (
+            <p className="hint">还没有订阅源。点右上角「配置」添加。</p>
+          ) : null}
+        </>
+        ) : sidebarModule === "cloud" ? (
+        <>
+          <p className="nav-hint">
+            克隆原文件到此目录。与百度云盘的同步请在百度网盘客户端里把该文件夹配成同步目录。
+          </p>
+          <div className="nav-item active" title={cloudPath || undefined}>
+            云盘
+          </div>
         </>
         ) : sidebarModule === "collect" ? (
         <>
-          <p className="hint">粘贴公开链接，下载图片、图集或视频，并记下出处。</p>
           <button
             type="button"
-            className={`nav-item ${!collectFilterId ? "active" : ""}`}
-            onClick={() => setCollectFilterId(null)}
+            className={`nav-item ${!collectSource ? "active" : ""}`}
+            onClick={() => setCollectSource(null)}
           >
             全部存档
+            <span className="nav-count">{collects.length}</span>
           </button>
-          {collects.map((c) => (
+          {collectGroups.map((g) => (
             <button
-              key={c.id}
+              key={g.key}
               type="button"
-              className={`nav-item ${collectFilterId === c.id ? "active" : ""}`}
-              title={c.url}
-              onClick={() => setCollectFilterId(c.id)}
+              className={`nav-item ${collectSource === g.key ? "active" : ""}`}
+              onClick={() => setCollectSource(g.key)}
             >
-              {collectKindLabel(c.kind)} · {collectHost(c.url)}
+              {g.label}
+              <span className="nav-count">{g.count}</span>
             </button>
           ))}
         </>
@@ -4186,7 +4684,7 @@ export default function App() {
         </a>
       </aside>
 
-      <main className="main">
+      <main className="main" ref={mainRef}>
         <header className="toolbar">
           <nav className="module-tabs" aria-label="一级模块">
             <a
@@ -4223,6 +4721,13 @@ export default function App() {
               onClick={goCollectModule}
             >
               收藏
+            </a>
+            <a
+              className={`module-tab ${currentModule === "cloud" ? "active" : ""}`}
+              href={PATHS.cloud}
+              onClick={goCloudModule}
+            >
+              云盘
             </a>
           </nav>
           {viewFolderId ? (
@@ -4276,27 +4781,85 @@ export default function App() {
             </div>
           ) : null}
           <div className="toolbar-bar">
-            <div className="toolbar-note">
-              <div className="meta">{headerMeta}</div>
-              {status && status !== headerMeta ? <div className="status">{status}</div> : null}
-            </div>
           {viewFolderId ? null : mode === "settings" ? (
             <div className="search-row">
               <div className="panel-title">设置</div>
             </div>
           ) : mode === "organize" ? (
             <div className="search-row search-row-actions">
+              <MediaSearch
+                query={query}
+                onQuery={setQuery}
+                onSubmit={() => void onSearch()}
+                busy={busy}
+                placeholder={
+                  useClip
+                    ? `以文搜图（${info?.aiMockMode === false ? "本地 CLIP" : "Mock CLIP"}）…`
+                    : "文件名 / 标签全文搜索…"
+                }
+                useClip={useClip}
+                onUseClip={setUseClip}
+                submitLabel="搜索"
+              />
               <button type="button" className="primary" onClick={() => void refreshOrganize()} disabled={busy}>
-                {busy ? "归类中…" : "重新归类"}
+                {organizeAction === "rules" ? "整理中…" : "批量整理"}
+              </button>
+              <button type="button" onClick={() => void organizeWithAi()} disabled={busy}>
+                {organizeAction === "ai" ? "打标中…" : "AI打标"}
               </button>
             </div>
-          ) : mode === "collect" ? (
+          ) : mode === "cloud" ? (
             <div className="search-row search-row-actions">
+              {listing?.parent ? (
+                <button type="button" onClick={() => setBrowsePath(listing.parent!)} disabled={busy}>
+                  上级
+                </button>
+              ) : null}
+              <MediaSearch
+                query={query}
+                onQuery={setQuery}
+                onSubmit={() => void onSearch()}
+                busy={busy}
+                placeholder={
+                  useClip
+                    ? `以文搜图（${info?.aiMockMode === false ? "本地 CLIP" : "Mock CLIP"}）…`
+                    : "文件名 / 标签全文搜索…"
+                }
+                useClip={useClip}
+                onUseClip={setUseClip}
+                submitLabel="搜索"
+              />
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => {
-                  refreshCollect(collectFilterId).catch((e) => setStatus(String(e)));
+                  refreshCloud(browsePath).catch((e) => setStatus(String(e)));
+                }}
+              >
+                刷新
+              </button>
+            </div>
+          ) : mode === "collect" ? (
+            <div className="search-row search-row-actions">
+              <MediaSearch
+                query={query}
+                onQuery={setQuery}
+                onSubmit={() => void onSearch()}
+                busy={busy}
+                placeholder={
+                  useClip
+                    ? `以文搜图（${info?.aiMockMode === false ? "本地 CLIP" : "Mock CLIP"}）…`
+                    : "文件名 / 标签全文搜索…"
+                }
+                useClip={useClip}
+                onUseClip={setUseClip}
+                submitLabel="搜索"
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  refreshCollect().catch((e) => setStatus(String(e)));
                 }}
               >
                 刷新
@@ -4304,6 +4867,22 @@ export default function App() {
             </div>
           ) : mode === "subscribe" || (mode === "generate" && generateView !== "created") ? (
             <div className={`search-row${generateView === "prompt" && mode === "generate" ? "" : " search-row-actions"}`}>
+              <MediaSearch
+                query={query}
+                onQuery={setQuery}
+                onSubmit={() => void onSearch()}
+                busy={busy}
+                placeholder={
+                  mode === "generate" && generateView === "prompt"
+                    ? "搜索提示词…"
+                    : useClip
+                      ? `以文搜图（${info?.aiMockMode === false ? "本地 CLIP" : "Mock CLIP"}）…`
+                      : "文件名 / 标签全文搜索…"
+                }
+                useClip={useClip}
+                onUseClip={setUseClip}
+                submitLabel="搜索"
+              />
               {mode === "generate" && generateView === "prompt" ? (
                 <div className="panel-title">
                   {promptCategoryId
@@ -4312,15 +4891,25 @@ export default function App() {
                 </div>
               ) : null}
               {mode === "subscribe" ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    refreshSources().catch((e) => setStatus(String(e)));
-                  }}
-                  disabled={busy}
-                >
-                  刷新
-                </button>
+                <>
+                  <button
+                    type="button"
+                    aria-pressed={sourceFormOpen}
+                    onClick={() => setSourceFormOpen((open) => !open)}
+                  >
+                    配置
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      refreshSources().catch((e) => setStatus(String(e)));
+                      refreshSubscribeResults(sourceFilterId).catch((e) => setStatus(String(e)));
+                    }}
+                    disabled={busy}
+                  >
+                    刷新
+                  </button>
+                </>
               ) : generateView === "prompt" ? (
                 <>
                   {promptFormOpen ? (
@@ -4362,40 +4951,49 @@ export default function App() {
             </div>
           ) : (
             <div className="search-row">
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && onSearch()}
-                placeholder={
-                  mode === "browse"
-                    ? "筛选当前目录文件名…"
-                    : useClip
+              {mode === "browse" ? (
+                <>
+                  <input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && onSearch()}
+                    placeholder="筛选当前目录文件名…"
+                  />
+                  <button type="button" onClick={onSearch} disabled={busy}>
+                    筛选
+                  </button>
+                </>
+              ) : (
+                <MediaSearch
+                  query={query}
+                  onQuery={setQuery}
+                  onSubmit={() => void onSearch()}
+                  busy={busy}
+                  placeholder={
+                    useClip
                       ? `以文搜图（${info?.aiMockMode === false ? "本地 CLIP" : "Mock CLIP"}）…`
                       : "文件名 / 标签全文搜索…"
-                }
-              />
-              {mode === "library" || inCreated || inSubscribed ? (
-                <label className="clip-toggle">
-                  <input
-                    type="checkbox"
-                    checked={useClip}
-                    onChange={(e) => setUseClip(e.target.checked)}
-                  />
-                  CLIP
-                </label>
-              ) : null}
-              <button type="button" onClick={onSearch} disabled={busy}>
-                {mode === "browse" ? "筛选" : "搜索"}
-              </button>
+                  }
+                  useClip={useClip}
+                  onUseClip={setUseClip}
+                  submitLabel="搜索"
+                />
+              )}
               {mode === "library" ? (
-                <>
-                  <button type="button" className="primary" onClick={onImport} disabled={busy}>
-                    导入
+                <div className="search-row-end">
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={openLinkedFolderFilter}
+                    disabled={busy}
+                    title="按已经关联的文件夹筛选"
+                  >
+                    {linkedFolderFilter ? `筛选 ${linkedFolderFilter.length}` : "筛选"}
                   </button>
                   <button type="button" onClick={onAddDisplayFolder} disabled={busy} title="查看已关联文件夹，并可继续追加">
                     追加文件夹
                   </button>
-                </>
+                </div>
               ) : inCreated ? (
                 <button
                   type="button"
@@ -4465,6 +5063,10 @@ export default function App() {
               )}
             </div>
           )}
+            <div className="toolbar-note">
+              <div className="meta">{headerMeta}</div>
+              {status && status !== headerMeta ? <div className="status">{status}</div> : null}
+            </div>
           </div>
           {pathAsk ? (
             <div className="path-ask">
@@ -4786,7 +5388,11 @@ export default function App() {
                         />
                         <div className="card-meta">
                           <span className="name">{a.filename}</span>
-                          <span className="badge">{group.label}</span>
+                          <span className="badge">
+                            {contentTagText(a.tags)
+                              ? `${group.label} · ${contentTagText(a.tags)}`
+                              : group.label}
+                          </span>
                         </div>
                       </button>
                     ))}
@@ -4800,6 +5406,56 @@ export default function App() {
               </div>
             ) : null}
           </section>
+        ) : mode === "cloud" ? (
+          <section className="grid">
+            {!listing ? (
+              <div className="empty">
+                <p>{browseError ? "云盘目录不可用" : "正在打开云盘…"}</p>
+                <p className="hint">{browseError || cloudPath}</p>
+              </div>
+            ) : listing.folders.length === 0 && listing.media.length === 0 ? (
+              <div className="empty">
+                <p>云盘还是空的。</p>
+                <p className="hint">
+                  在其他页面勾选素材，点「存档到云盘」。原文件会克隆到 {cloudPath || "云盘目录"}，源文件留在原地。
+                </p>
+              </div>
+            ) : (
+              <>
+                {listing.folders.map((f) => (
+                  <button
+                    key={f.path}
+                    type="button"
+                    className="card folder-card"
+                    onClick={() => {
+                      setPicked(null);
+                      setBrowsePath(f.path);
+                    }}
+                  >
+                    <div className="thumb folder-thumb">文件夹</div>
+                    <div className="card-meta">
+                      <span className="name">{f.name}</span>
+                      <span className="badge">DIR</span>
+                    </div>
+                  </button>
+                ))}
+                {listing.media.map((m) => (
+                  <div
+                    key={m.path}
+                    className={`card ${picked?.path === m.path ? "card-active" : ""}`}
+                  >
+                    <button type="button" className="card-body" onClick={() => setPicked(m)}>
+                      <ExternalThumb item={m} />
+                      <div className="card-meta">
+                        <span className="name">{m.name}</span>
+                        <span className="badge">克隆</span>
+                      </div>
+                    </button>
+                  </div>
+                ))}
+              </>
+            )}
+          </section>
         ) : mode === "collect" ? (
           <section className="panel">
             <div className="form-card">
@@ -4809,11 +5465,11 @@ export default function App() {
                   rows={3}
                   value={collectUrl}
                   onChange={(e) => setCollectUrl(e.target.value)}
-                  placeholder="https://… 图片、图集页面或视频"
+                  placeholder="粘贴链接，或整段分享文案"
                 />
               </label>
               <p className="hint">
-                直链会下载该文件。公开网页抽取图片和视频（遵守 robots.txt，图片最多 30、视频最多 8，单个视频 200MB），出处记为这条链接。登录墙站点请改用订阅盯梢。
+                会自动识别文案里的第一条链接。直链会下载该文件。公开网页抽取图片和视频（遵守 robots.txt，图片最多 30、视频最多 8，单个视频 200MB），出处记为这条链接。小红书分享只保存这一条笔记里的图片、图集或一条视频，不登录、不翻页。其他登录墙站点请改用订阅盯梢。
               </p>
               <button
                 type="button"
@@ -4825,12 +5481,16 @@ export default function App() {
               </button>
             </div>
             <section className="grid">
-              {assets.length === 0 ? (
+              {collectAssets.length === 0 ? (
                 <div className="empty">
-                  <p>还没有收藏。粘贴一条链接，图片、图集或视频会入库并记下出处。</p>
+                  <p>
+                    {collectSource
+                      ? "这个来源还没有收藏。"
+                      : "还没有收藏。粘贴一条链接，图片、图集或视频会入库并记下出处。"}
+                  </p>
                 </div>
               ) : (
-                assets.map((a) => (
+                collectAssets.map((a) => (
                   <button
                     key={a.id}
                     type="button"
@@ -4870,8 +5530,9 @@ export default function App() {
               setStatus("已保存 AI 服务配置");
             }}
           />
-        ) : mode === "subscribe" ? (
+        ) : mode === "subscribe" && sourceFormOpen ? (
           <section className="panel subscribe-config">
+              <div className="subscribe-config-layout">
               <div className="form-card">
               <label className="tag-label">
                 名称
@@ -4951,9 +5612,10 @@ export default function App() {
                 {pinterestWatch ? "添加盯梢" : "添加并拉取"}
               </button>
               </div>
+              <div className="subscribe-sources">
             {sources.length === 0 ? (
               <div className="empty">
-                <p>还没有订阅源。可粘贴 Pinterest 看板 URL，由插件自动盯梢入库。</p>
+                <p>还没有订阅源。左侧填写后添加，可粘贴 Pinterest 看板 URL，由插件自动盯梢入库。</p>
               </div>
             ) : (
               sources.map((s) => (
@@ -4995,11 +5657,9 @@ export default function App() {
                     </button>
                     <button type="button" onClick={() => {
                       setSourceFilterId(s.id);
-                      setMode("subscribed");
-                      setViewFolderId(null);
+                      setSourceFormOpen(false);
                       setSelected(null);
                       setPicked(null);
-                      setColorFilter(null);
                     }}>
                       查看素材
                     </button>
@@ -5010,7 +5670,52 @@ export default function App() {
                 </div>
               ))
             )}
+              </div>
+              </div>
           </section>
+        ) : mode === "subscribe" ? (
+              <section className="grid">
+                {assets.length === 0 ? (
+                  <div className="empty">
+                    <p>
+                      {sourceFilterId
+                        ? "这个订阅源还没有入库图片。点「配置」拉取，或在左侧看全部。"
+                        : "还没有订阅入库的图片。点右上角「配置」添加 RSS、公开网页或 Pinterest 看板。"}
+                    </p>
+                  </div>
+                ) : (
+                  assets.map((a) => (
+                    <div
+                      key={a.id}
+                      className={`card ${selected?.id === a.id ? "card-active" : ""}`}
+                      style={{ borderColor: a.dominantColor || "transparent" }}
+                    >
+                      <button
+                        type="button"
+                        className="card-body"
+                        onPointerDown={(e) => onLibCardPointerDown(a, e)}
+                        onPointerMove={onLibCardPointerMove}
+                        onPointerUp={() => onLibCardPointerUp(a)}
+                        onPointerCancel={onLibCardPointerCancel}
+                        title="单击详情 · 拖动可拖出"
+                      >
+                        <RatioThumb
+                          src={libraryRoot ? assetSrc(libraryRoot, a) : null}
+                          alt={a.filename}
+                          cacheKey={a.id}
+                          width={a.width}
+                          height={a.height}
+                          background={a.dominantColor || undefined}
+                        />
+                        <div className="card-meta">
+                          <span className="name">{a.filename}</span>
+                          <span className="badge">{sourceKindLabel(a.sourceKind)}</span>
+                        </div>
+                      </button>
+                    </div>
+                  ))
+                )}
+              </section>
         ) : mode === "generate" && generateView === "prompt" ? (
           <section className="panel">
             {promptFormOpen ? (
@@ -5449,12 +6154,57 @@ export default function App() {
               )}
             </div>
           </section>
+        ) : linkedFoldersView ? (
+          <section className="grid">
+            {linkedSourceFolders.length === 0 ? (
+              <div className="empty">
+                <p>还没有关联文件夹。</p>
+                <p className="hint">外置卷、本地库、中转站追加的目录会显示在这里。只做索引，不复制原文件。</p>
+                <button type="button" className="primary" onClick={onAddDisplayFolder} disabled={busy}>
+                  追加文件夹
+                </button>
+              </div>
+            ) : (
+              linkedSourceFolders.map((folder) => (
+                <button
+                  key={`${folder.kind}:${folder.path}`}
+                  type="button"
+                  className="card folder-card"
+                  title={folder.path}
+                  onClick={() => {
+                    setShowLinkedFolders(false);
+                    setMode("browse");
+                    setBrowseKind(folder.kind);
+                    setViewFolderId(null);
+                    setPicked(null);
+                    setSelected(null);
+                    setTagFilter(null);
+                    setQuery("");
+                    setBrowsePath(folder.path);
+                    console.info("[inspirex]", {
+                      event: "library_folder_open",
+                      kind: folder.kind,
+                      path: folder.path,
+                    });
+                  }}
+                >
+                  <div className="thumb folder-thumb">文件夹</div>
+                  <div className="card-meta">
+                    <span className="name">{folder.name}</span>
+                    <span className="badge">{folder.label}</span>
+                  </div>
+                </button>
+              ))
+            )}
+          </section>
         ) : (
           <section className="grid">
-            {assets.length === 0 && libraryMedia.length === 0 ? (
+            {(linkedFolderFilter ? libraryMedia.length === 0 : assets.length === 0 && libraryMedia.length === 0) ? (
               <div className="empty">
                 <p>
-                  {tagFilter
+                  {linkedFolderFilter
+                    ? "所选文件夹里没有可显示的图片或视频。"
+                    : tagFilter
                     ? `没有带「${tagFilter}」标签的${mode === "generate" && generateView === "created" ? "AI作品" : inCreated ? "AI创作" : inSubscribed ? "订阅图片" : "素材"}。点开一张图，再点标签旁 + 即可贴上。`
                     : inSubscribed
                       ? sourceFilterId
@@ -5507,7 +6257,7 @@ export default function App() {
                     </button>
                   </div>
                 ))}
-                {assets.map((a) => (
+                {(linkedFolderFilter ? [] : assets).map((a) => (
                 <div
                   key={a.id}
                   className={`card ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
@@ -5553,12 +6303,14 @@ export default function App() {
                 </div>
                 ))}
                 {libraryMediaTruncated ? (
-                  <div className="load-more">
-                    <button type="button" onClick={loadMoreLibrary} disabled={busy}>
-                      {busy
-                        ? "加载中…"
-                        : `加载更多链接图（已 ${libraryMedia.length}/${libraryMediaTotal}）`}
-                    </button>
+                  <div
+                    className="load-more load-more-status"
+                    ref={libraryLoadSentinelRef}
+                    role="status"
+                  >
+                    {libraryPaging || busy
+                      ? "加载中…"
+                      : `继续下滑加载（已 ${libraryMedia.length}/${libraryMediaTotal}）`}
                   </div>
                 ) : null}
               </>
@@ -5571,6 +6323,22 @@ export default function App() {
             <span className="selection-count">
               已选 {browseSelected.size + libSelected.size}
             </span>
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => {
+                void (async () => {
+                  const paths = [...browseSelected];
+                  for (const id of libSelected) {
+                    paths.push(await invoke<string>("get_asset_abs_path", { assetId: id }));
+                  }
+                  await archiveToCloud(paths);
+                })();
+              }}
+            >
+              存档到云盘
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -5687,6 +6455,15 @@ export default function App() {
             </div>
             <p className="hint">点色块切换；与 Finder 标签相同，不另存副本。</p>
           </div>
+          <div className="detail-actions">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void archiveToCloud([picked.path])}
+            >
+              存档到云盘
+            </button>
+          </div>
         </aside>
       ) : null}
 
@@ -5798,11 +6575,34 @@ export default function App() {
             <button type="button" onClick={onRevealAsset}>
               Finder 显示
             </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                void (async () => {
+                  const abs = await invoke<string>("get_asset_abs_path", { assetId: selected.id });
+                  await archiveToCloud([abs]);
+                })();
+              }}
+            >
+              存档到云盘
+            </button>
             <button type="button" className="danger" onClick={onDeleteAsset}>
               删除素材
             </button>
           </div>
         </aside>
+      ) : null}
+      {folderFilterDraft ? (
+        <LinkedFolderFilterDialog
+          rows={folderFilterRows}
+          selected={folderFilterDraft}
+          busy={busy}
+          onChange={setFolderFilterDraft}
+          onCancel={() => setFolderFilterDraft(null)}
+          onClear={clearLinkedFolderFilter}
+          onApply={applyLinkedFolderFilter}
+        />
       ) : null}
       {sourceEditor ? (
         <SourceFoldersDialog
