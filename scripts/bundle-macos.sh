@@ -14,13 +14,15 @@ mkdir -p "$CARGO_TARGET"
 BUNDLE_DIR="$CARGO_TARGET/release/bundle"
 DIST_DIR="$ROOT/dist/macos"
 
+VERSION="$(bash "$ROOT/scripts/bump-release-version.sh")"
+
 {
   echo "===== inspirex bundle-macos $(date '+%Y-%m-%d %H:%M:%S') ====="
   echo "root=$ROOT"
   echo "cargo_target=$CARGO_TARGET"
   uname -m
   rustc -V
-  echo "version=0.3.1 llm_text=MiniMax-M3 llm_image=image-01 key_in_bundle=false"
+  echo "version=$VERSION llm_text=MiniMax-M3 llm_image=image-01 key_in_bundle=false"
 } | tee "$LOG"
 
 if [[ ! -d node_modules ]]; then
@@ -53,8 +55,10 @@ if ! hdiutil verify "$OUT" >>"$LOG" 2>&1; then
 fi
 
 ls -lh "$OUT" | tee -a "$LOG"
+printf '%s\n' "$VERSION" > "$LOG_DIR/shipped-version"
 echo
 echo "====== bundle ok ======"
+echo "version: $VERSION"
 echo "DMG: $OUT"
 echo "安装: 打开 DMG，把 InspireX 拖到 Applications"
 echo "首次若被拦截: 右键 → 打开"
