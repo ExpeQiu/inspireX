@@ -64,10 +64,7 @@ fn open_photos_db(lib: &Path) -> Result<Connection, String> {
 }
 
 fn open_photos_db_via_copy(db: &Path) -> Result<Connection, String> {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "inspirex-photos-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("inspirex-photos-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
     let dst = tmp_dir.join("Photos.sqlite");
     std::fs::copy(db, &dst).map_err(|e| format!("拷贝 Photos.sqlite 失败: {e}"))?;
@@ -217,12 +214,7 @@ pub fn list_keywords(conn: &Connection) -> Result<Vec<PhotosTaxonomyItem>, Strin
             .iter()
             .find(|c| c.contains("KEYWORDS") && !c.starts_with("Z_1") && *c != "Z_1KEYWORDS")
             .cloned()
-            .or_else(|| {
-                jcols
-                    .iter()
-                    .find(|c| c.contains("KEYWORD"))
-                    .cloned()
-            });
+            .or_else(|| jcols.iter().find(|c| c.contains("KEYWORD")).cloned());
         let Some(kw_col) = kw_col else { continue };
         // 另一列通常指向 asset attributes
         let other = jcols.iter().find(|c| **c != kw_col).cloned();
@@ -342,7 +334,10 @@ pub fn load_taxonomy(lib: &Path) -> PhotosTaxonomy {
 
 /// 某人物对应的 (directory, filename) 集合。
 #[cfg(test)]
-pub fn filenames_for_person(conn: &Connection, person: &str) -> Result<HashSet<(String, String)>, String> {
+pub fn filenames_for_person(
+    conn: &Connection,
+    person: &str,
+) -> Result<HashSet<(String, String)>, String> {
     let Some(face) = detect_face_cols(conn) else {
         return Ok(HashSet::new());
     };
@@ -364,7 +359,9 @@ pub fn filenames_for_person(conn: &Connection, person: &str) -> Result<HashSet<(
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([person], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .query_map([person], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
         .map_err(|e| e.to_string())?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
@@ -497,7 +494,9 @@ mod tests {
         assert_eq!(people[0].name, "小明");
         assert_eq!(people[0].count, 2);
         let places = list_places(&conn).unwrap();
-        assert!(places.iter().any(|p| p.name.contains("上海") || p.name.contains("北京")));
+        assert!(places
+            .iter()
+            .any(|p| p.name.contains("上海") || p.name.contains("北京")));
         let set = filenames_for_person(&conn, "小明").unwrap();
         assert_eq!(set.len(), 2);
     }

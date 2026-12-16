@@ -108,6 +108,8 @@ input {
   position: sticky;
   bottom: 0;
   z-index: 3;
+  margin-top: auto;
+  flex-shrink: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -385,6 +387,7 @@ button.finder-tag-chip {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  height: 100%;
   overflow: auto;
 }
 
@@ -1008,10 +1011,141 @@ button.primary {
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(var(--grid-min, 148px), 1fr));
   gap: 12px;
   align-items: start;
   padding: 16px 20px 28px;
+}
+
+.collect-grid {
+  --grid-min: 176px;
+  gap: 16px 14px;
+}
+
+.collect-card {
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  overflow: visible;
+}
+
+.collect-card:hover,
+.collect-card.card-active {
+  transform: none;
+  background: transparent;
+}
+
+.collect-cover {
+  position: relative;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+.collect-grid .thumb {
+  aspect-ratio: 3 / 4 !important;
+  border-radius: 12px;
+}
+
+.collect-cover .thumb-play {
+  width: 42px;
+  height: 42px;
+  background: rgba(0, 0, 0, 0.45);
+  font-size: 14px;
+}
+
+.collect-title {
+  margin: 8px 2px 0;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.collect-chips {
+  margin: 6px 2px 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.collect-chips span {
+  background: var(--surface-2);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.main:has(.zoom-dock) .grid {
+  padding-bottom: 72px;
+}
+
+.main:has(.selection-bar) .grid {
+  padding-bottom: 108px;
+}
+
+.zoom-dock {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 12%, transparent);
+  font-family: "Avenir Next", "Segoe UI", sans-serif;
+  opacity: 0.38;
+  transition: opacity 180ms ease;
+}
+
+.zoom-dock.is-near,
+.zoom-dock:focus-within {
+  opacity: 1;
+}
+
+.app-detail-open .zoom-dock {
+  right: calc(min(480px, 90vw) + 20px);
+}
+
+.app-selecting .zoom-dock {
+  bottom: 76px;
+}
+
+.zoom-dock button {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.zoom-dock input[type="range"] {
+  width: 112px;
+  height: 28px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.zoom-dock-label {
+  min-width: 40px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: right;
+  cursor: pointer;
+  user-select: none;
 }
 
 .organize-board {
@@ -1149,6 +1283,21 @@ button.primary {
 .card-selected {
   outline: 2px solid color-mix(in srgb, var(--accent) 70%, white);
   outline-offset: 1px;
+}
+
+.card.collect-card:hover {
+  transform: none;
+}
+
+.card.collect-card.card-active,
+.card.collect-card.card-selected {
+  outline: none;
+}
+
+.card.collect-card.card-active .collect-cover,
+.card.collect-card.card-selected .collect-cover {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, white);
+  outline-offset: 2px;
 }
 
 .card-body {
@@ -1923,10 +2072,33 @@ dd {
   }
 }
 
+.settings-tabs {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 16px;
+}
+
+.settings-tab.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+
 .settings-grid {
   display: grid;
   gap: 16px;
   max-width: 720px;
+}
+
+.archive-path {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.archive-path input {
+  flex: 1;
+  min-width: 0;
 }
 
 .settings-card h3 {

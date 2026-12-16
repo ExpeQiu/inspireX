@@ -45,9 +45,20 @@ pub struct PhotosBrowseFilter {
 
 impl PhotosBrowseFilter {
     pub fn is_empty(&self) -> bool {
-        self.person.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true)
-            && self.place.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true)
-            && self.keyword.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true)
+        self.person
+            .as_ref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+            && self
+                .place
+                .as_ref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            && self
+                .keyword
+                .as_ref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
     }
 }
 
@@ -509,9 +520,9 @@ pub fn list_index_listing(kind: &str) -> ExternalListing {
                     file_size: None,
                     modified_at: None,
                     mime: None,
-                people: Vec::new(),
-                place: None,
-                keywords: Vec::new(),
+                    people: Vec::new(),
+                    place: None,
+                    keywords: Vec::new(),
                 })
         })
         .collect();
@@ -547,7 +558,13 @@ pub fn list_browse_for_kind(
     media_limit: usize,
     media_offset: usize,
 ) -> Result<ExternalListing, String> {
-    list_browse_for_kind_filtered(path, kind, media_limit, media_offset, PhotosBrowseFilter::default())
+    list_browse_for_kind_filtered(
+        path,
+        kind,
+        media_limit,
+        media_offset,
+        PhotosBrowseFilter::default(),
+    )
 }
 
 pub fn list_browse_for_kind_filtered(
@@ -567,9 +584,8 @@ pub fn list_browse_for_kind_filtered(
             return Ok(list_index_listing(kind));
         }
         let safe = ensure_under_kind(&target, kind)?;
-        let bound = matching_index_root(kind, &safe).ok_or_else(|| {
-            format!("不在已绑定的{}索引内", index_kind_label(kind))
-        })?;
+        let bound = matching_index_root(kind, &safe)
+            .ok_or_else(|| format!("不在已绑定的{}索引内", index_kind_label(kind)))?;
         let mut listing =
             list_external_dir_filtered(&safe, media_limit, media_offset, &bound, &photos_filter)?;
         listing.root = virtual_root.to_string();
@@ -880,9 +896,9 @@ pub fn list_picker_dir_under(
             file_size: None,
             modified_at: None,
             mime: None,
-        people: Vec::new(),
-        place: None,
-        keywords: Vec::new(),
+            people: Vec::new(),
+            place: None,
+            keywords: Vec::new(),
         });
     }
 
@@ -1277,9 +1293,9 @@ pub fn item_from_path(p: &Path) -> Option<ExternalItem> {
         file_size,
         modified_at,
         mime,
-    people: Vec::new(),
-    place: None,
-    keywords: Vec::new(),
+        people: Vec::new(),
+        place: None,
+        keywords: Vec::new(),
     })
 }
 
@@ -1412,9 +1428,9 @@ pub fn list_external_dir_filtered(
                     file_size,
                     modified_at,
                     mime: None,
-                people: Vec::new(),
-                place: None,
-                keywords: Vec::new(),
+                    people: Vec::new(),
+                    place: None,
+                    keywords: Vec::new(),
                 });
             }
             ExternalKind::Image | ExternalKind::Video => {
@@ -1442,9 +1458,9 @@ pub fn list_external_dir_filtered(
                     file_size,
                     modified_at,
                     mime,
-                people: Vec::new(),
-                place: None,
-                keywords: Vec::new(),
+                    people: Vec::new(),
+                    place: None,
+                    keywords: Vec::new(),
                 });
                 media_index += 1;
             }
@@ -1558,9 +1574,9 @@ fn photos_libraries_under(pictures: &Path) -> Vec<ExternalItem> {
                     .map(|d| d.as_secs() as i64)
             }),
             mime: None,
-        people: Vec::new(),
-        place: None,
-        keywords: Vec::new(),
+            people: Vec::new(),
+            place: None,
+            keywords: Vec::new(),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1718,17 +1734,32 @@ fn list_photos_via_walk(lib: &Path) -> Vec<ExternalItem> {
 }
 
 fn matches_photos_filter(item: &ExternalItem, filter: &PhotosBrowseFilter) -> bool {
-    if let Some(person) = filter.person.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(person) = filter
+        .person
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         if !item.people.iter().any(|p| p == person) {
             return false;
         }
     }
-    if let Some(place) = filter.place.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(place) = filter
+        .place
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         if item.place.as_deref() != Some(place) {
             return false;
         }
     }
-    if let Some(kw) = filter.keyword.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(kw) = filter
+        .keyword
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         if !item.keywords.iter().any(|k| k == kw) {
             return false;
         }

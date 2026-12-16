@@ -111,8 +111,29 @@ pub fn organize_library(
 #[tauri::command]
 pub fn organize_subjects_ai(
     state: State<'_, Arc<AppState>>,
+    asset_ids: Option<Vec<String>>,
+    skip: Option<Vec<String>>,
 ) -> Result<crate::organize::OrganizeResult, String> {
-    rpc::organize_subjects_ai(&state)
+    rpc::organize_subjects_ai(
+        &state,
+        asset_ids.as_deref(),
+        skip.as_deref().unwrap_or(&[]),
+    )
+}
+
+#[tauri::command]
+pub fn list_categorized_asset_ids(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, String> {
+    rpc::list_categorized_asset_ids(&state)
+}
+
+#[tauri::command]
+pub fn sync_subject_folders(
+    state: State<'_, Arc<AppState>>,
+    skip: Option<Vec<String>>,
+) -> Result<i64, String> {
+    rpc::sync_subject_folders(&state, skip.as_deref().unwrap_or(&[]))
 }
 
 #[tauri::command]
@@ -539,10 +560,44 @@ pub fn set_ai_settings(
     state: State<'_, Arc<AppState>>,
     text: Option<crate::aisettings::AiEndpointPatch>,
     image: Option<crate::aisettings::AiEndpointPatch>,
+    vision: Option<crate::aisettings::AiEndpointPatch>,
     video: Option<crate::aisettings::AiEndpointPatch>,
 ) -> Result<crate::aisettings::AiServicesView, String> {
     rpc::set_ai_settings(
         &state,
-        crate::aisettings::AiServicesPatch { text, image, video },
+        crate::aisettings::AiServicesPatch {
+            text,
+            image,
+            vision,
+            video,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn get_archive_paths(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::archives::ArchivePathsView, String> {
+    Ok(crate::library::archive_paths(&state))
+}
+
+#[tauri::command]
+pub fn set_archive_paths(
+    state: State<'_, Arc<AppState>>,
+    thumb: String,
+    subscribe: String,
+    ai: String,
+    collect: String,
+    cloud: String,
+) -> Result<crate::archives::ArchivePathsView, String> {
+    crate::library::set_archive_paths(
+        &state,
+        crate::archives::ArchivePathsPatch {
+            thumb,
+            subscribe,
+            ai,
+            collect,
+            cloud,
+        },
     )
 }

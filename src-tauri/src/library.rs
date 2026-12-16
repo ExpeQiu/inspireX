@@ -1,4 +1,5 @@
 use crate::aisettings::{self, AiEndpoint, AiServices};
+use crate::archives::{self, ArchivePaths};
 use crate::clip::ClipService;
 use crate::db::{self, DbResult};
 use crate::models::{DeleteAssetResult, Folder, ImportResult, LibraryInfo};
@@ -63,6 +64,7 @@ fn collect_media_files(path: &Path) -> Result<Vec<PathBuf>, String> {
 pub struct AppState {
     pub library_path: PathBuf,
     pub classify_root: PathBuf,
+    pub archives: RwLock<ArchivePaths>,
     thumb_root: RwLock<PathBuf>,
     pub ai_mock_mode: bool,
     pub db_path: PathBuf,
@@ -106,9 +108,11 @@ impl AppState {
             .unwrap_or(360);
         let thumb_root = crate::thumb::resolve_thumb_root(&library_path);
         let classify_root = crate::classify::resolve_classify_root(&library_path);
+        let archives = RwLock::new(archives::load(&classify_root));
         Self {
             library_path,
             classify_root,
+            archives,
             thumb_root: RwLock::new(thumb_root),
             ai_mock_mode,
             db_path,
@@ -132,6 +136,12 @@ impl AppState {
         Self {
             library_path: library_path.clone(),
             classify_root: library_path.join("classify"),
+            archives: RwLock::new(ArchivePaths {
+                subscribe: library_path.join("classify").join("订阅"),
+                ai: library_path.join("classify").join("AI创作"),
+                collect: library_path.join("classify").join("收藏"),
+                cloud: library_path.join("cloud"),
+            }),
             thumb_root: RwLock::new(library_path.join("thumb-cache")),
             ai_mock_mode: true,
             db_path,
@@ -152,12 +162,20 @@ impl AppState {
         self.ai.read().image.clone()
     }
 
+    pub fn ai_vision(&self) -> AiEndpoint {
+        self.ai.read().vision.clone()
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.library_path.join("files"))?;
         std::fs::create_dir_all(self.library_path.join("thumbs"))?;
         std::fs::create_dir_all(self.library_path.join("inbox"))?;
         crate::classify::ensure_buckets(&self.classify_root)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let archives = self.archives.read();
+        for dir in [&archives.subscribe, &archives.ai, &archives.collect] {
+            std::fs::create_dir_all(dir)?;
+        }
         Ok(())
     }
 
@@ -193,6 +211,49 @@ pub fn set_thumb_root(state: &AppState, path: &str) -> Result<String, String> {
     *state.thumb_root.write() = root.clone();
     log::info!(target: "inspirex", "thumb_root path={}", root.display());
     Ok(root.display().to_string())
+}
+
+pub fn archive_paths(state: &AppState) -> archives::ArchivePathsView {
+    archives::view_of(&state.thumb_root(), &state.archives.read())
+}
+
+pub fn set_archive_paths(
+    state: &AppState,
+    patch: archives::ArchivePathsPatch,
+) -> Result<archives::ArchivePathsView, String> {
+    let thumb = normalize_archive_dir("缩略图", &patch.thumb)?;
+    let next = ArchivePaths {
+        subscribe: normalize_archive_dir("订阅", &patch.subscribe)?,
+        ai: normalize_archive_dir("AI 生图", &patch.ai)?,
+        collect: normalize_archive_dir("收藏", &patch.collect)?,
+        cloud: normalize_archive_dir("云盘", &patch.cloud)?,
+    };
+    set_thumb_root(state, &thumb.display().to_string())?;
+    archives::save(&next)?;
+    *state.archives.write() = next;
+    log::info!(
+        target: "inspirex",
+        "archive_paths thumb={} subscribe={} ai={} collect={} cloud={}",
+        state.thumb_root().display(),
+        state.archives.read().subscribe.display(),
+        state.archives.read().ai.display(),
+        state.archives.read().collect.display(),
+        state.archives.read().cloud.display()
+    );
+    Ok(archive_paths(state))
+}
+
+fn normalize_archive_dir(label: &str, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}目录为空"));
+    }
+    let root = PathBuf::from(trimmed);
+    std::fs::create_dir_all(&root).map_err(|e| format!("无法创建{label}目录 {}: {e}", root.display()))?;
+    if !root.is_dir() {
+        return Err(format!("{label}不是目录: {}", root.display()));
+    }
+    Ok(root)
 }
 
 pub fn create_folder(
@@ -530,15 +591,14 @@ fn import_one(
         .and_then(|e| e.to_str())
         .unwrap_or("bin")
         .to_ascii_lowercase();
-    let (stored_rel, stored_abs) = if let Some(dir) =
-        crate::classify::bucket_dir(&state.classify_root, &opts.source_kind)
-    {
-        let abs = dir.join(format!("{id}.{ext}"));
-        (abs.display().to_string(), abs)
-    } else {
-        let rel = format!("files/{id}.{ext}");
-        (rel.clone(), state.library_path.join(&rel))
-    };
+    let (stored_rel, stored_abs) =
+        if let Some(dir) = crate::archives::dir_for(&state.archives.read(), &opts.source_kind) {
+            let abs = dir.join(format!("{id}.{ext}"));
+            (abs.display().to_string(), abs)
+        } else {
+            let rel = format!("files/{id}.{ext}");
+            (rel.clone(), state.library_path.join(&rel))
+        };
     if let Some(parent) = stored_abs.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -695,16 +755,18 @@ pub fn delete_asset(
 
 /// 把已入库的收藏 / AI创作 / 订阅副本挪到分类目录。跨盘时复制后再删原件。
 pub fn migrate_classified_assets(state: &AppState) -> Result<usize, String> {
-    crate::classify::ensure_buckets(&state.classify_root)?;
     let conn = state.open_db().map_err(|e| e.to_string())?;
     let rows = db::list_asset_stores(&conn).map_err(|e| e.to_string())?;
     let mut moved = 0usize;
     for (id, kind, stored) in rows {
-        let Some(dir) = crate::classify::bucket_dir(&state.classify_root, &kind) else {
+        let Some(dir) = crate::archives::dir_for(&state.archives.read(), &kind) else {
             continue;
         };
         let current = stored_abs(state, &stored);
         if current.starts_with(&dir) {
+            continue;
+        }
+        if !current.starts_with(&state.library_path) {
             continue;
         }
         if !current.exists() {

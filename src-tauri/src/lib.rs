@@ -1,18 +1,19 @@
 mod aisettings;
+mod archives;
 mod browse;
-mod cloud;
 mod classify;
 mod clip;
+mod cloud;
 mod collect;
 mod commands;
 mod db;
-mod photos_meta;
 mod finder_tags;
 mod imagegen;
 mod ingest;
 mod library;
 mod models;
 mod organize;
+mod photos_meta;
 mod pipeline;
 mod promptmine;
 mod rpc;
@@ -171,6 +172,8 @@ pub fn run() {
             commands::set_asset_tags,
             commands::organize_library,
             commands::organize_subjects_ai,
+            commands::list_categorized_asset_ids,
+            commands::sync_subject_folders,
             commands::import_files,
             commands::import_url,
             commands::delete_asset_cmd,
@@ -200,6 +203,8 @@ pub fn run() {
             commands::get_finder_tags,
             commands::apply_finder_tag,
             commands::set_thumb_root,
+            commands::get_archive_paths,
+            commands::set_archive_paths,
             commands::get_image_thumb,
             commands::list_sources,
             commands::create_source,

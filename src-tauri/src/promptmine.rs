@@ -28,7 +28,7 @@ pub fn mine_from_image(state: &AppState, path: String) -> Result<MinedPrompt, St
     if !p.is_file() {
         return Err(format!("找不到图片: {path}"));
     }
-    let ep = state.ai_text();
+    let ep = state.ai_vision();
     let provider = effective_of(&ep.provider, &ep.api_key);
     log::info!(
         target: "inspirex",
@@ -130,7 +130,7 @@ pub fn tag_image_subjects(state: &AppState, path: &Path) -> Result<Option<Vec<St
     if !path.is_file() {
         return Ok(None);
     }
-    let ep = state.ai_text();
+    let ep = state.ai_vision();
     let provider = effective_of(&ep.provider, &ep.api_key);
     if provider == "mock" {
         log::info!(
@@ -208,7 +208,7 @@ fn vision_text(
     minimax: bool,
     temperature: f32,
 ) -> Result<String, String> {
-    let ep = state.ai_text();
+    let ep = state.ai_vision();
     let data_url = image_data_url(path)?;
     let model = caption_model(&ep.model, minimax);
     let url = chat_endpoint(&ep.base_url, minimax);
@@ -408,7 +408,10 @@ mod tests {
         let tags = parse_content_tags(
             "看图：{\"tags\":[\"跑车\",\"汽车\",\"人\",\"未识别\",\"横图 照片\",\"蓝色的超级跑车海报\",\"人/像\",\"汽车\"]} 完",
         );
-        assert_eq!(tags, vec!["跑车".to_string(), "汽车".to_string(), "人".to_string()]);
+        assert_eq!(
+            tags,
+            vec!["跑车".to_string(), "汽车".to_string(), "人".to_string()]
+        );
         assert!(parse_content_tags("没有 json").is_empty());
         assert!(parse_content_tags("{\"tags\":[]}").is_empty());
     }

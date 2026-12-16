@@ -10,6 +10,7 @@ const PATHS = {
   subscribe: "/subscribe",
   subscribed: "/subscribed",
   created: "/created",
+  collected: "/collected",
   generate: "/generate",
   generatePrompt: "/generate/prompt",
   generateCreated: "/generate/created",
@@ -55,6 +56,12 @@ function promptCategoryPath(id) {
   return `${PATHS.generatePrompt}/${encodeURIComponent(id)}`;
 }
 
+function organizeInboxOf(state) {
+  if (state.organizeInbox === true) return true;
+  if (state.organizeInbox === false) return false;
+  return !state.organizeDim && !state.organizeBucket;
+}
+
 function queryOf(state) {
   const q = new URLSearchParams();
   if (
@@ -66,8 +73,8 @@ function queryOf(state) {
   }
   if (state.tagFilter) q.set("tag", state.tagFilter);
   if (state.mode === "library" && state.colorFilter) q.set("color", state.colorFilter);
-  if (state.mode === "organize") {
-    if (state.organizeDim && state.organizeDim !== "格式") q.set("dim", state.organizeDim);
+  if (state.mode === "organize" && !organizeInboxOf(state)) {
+    if (state.organizeDim) q.set("dim", state.organizeDim);
     if (state.organizeBucket) q.set("bucket", state.organizeBucket);
   }
   const s = q.toString();
@@ -84,6 +91,7 @@ function toHref(state) {
   if (state.mode === "subscribe") return `${PATHS.subscribe}${queryOf(state)}`;
   if (state.mode === "subscribed") return `${PATHS.subscribed}${queryOf(state)}`;
   if (state.mode === "created") return `${PATHS.created}${queryOf(state)}`;
+  if (state.mode === "collected") return `${PATHS.collected}${queryOf(state)}`;
   if (state.mode === "collect") return `${PATHS.collect}${queryOf(state)}`;
   if (state.mode === "cloud") return `${PATHS.cloud}${queryOf(state)}`;
   if (state.mode === "generate") {
@@ -118,6 +126,7 @@ function parseAppUrl(pathname, search) {
     promptCategoryId: null,
     organizeDim: "格式",
     organizeBucket: null,
+    organizeInbox: true,
   };
   const folderMatch = segs.match(/^\/folders\/([^/]+)$/);
   if (folderMatch) {
@@ -129,18 +138,22 @@ function parseAppUrl(pathname, search) {
     };
   }
   if (segs === PATHS.organize) {
+    const dimRaw = q.get("dim");
+    const inbox = !dimRaw;
     return {
       ...base,
       mode: "organize",
       browsePath: null,
-      organizeDim: parseOrganizeDim(q.get("dim")),
-      organizeBucket: q.get("bucket"),
+      organizeDim: parseOrganizeDim(dimRaw),
+      organizeBucket: inbox ? null : q.get("bucket"),
+      organizeInbox: inbox,
     };
   }
   if (segs === PATHS.library) return { ...base, mode: "library", browsePath: null };
   if (segs === PATHS.subscribe) return { ...base, mode: "subscribe", browsePath: null };
   if (segs === PATHS.subscribed) return { ...base, mode: "subscribed", browsePath: null };
   if (segs === PATHS.created) return { ...base, mode: "created", browsePath: null };
+  if (segs === PATHS.collected) return { ...base, mode: "collected", browsePath: null };
   if (segs === PATHS.collect) return { ...base, mode: "collect", browsePath: null };
   if (segs === PATHS.cloud) return { ...base, mode: "cloud" };
   const promptCatMatch = segs.match(/^\/generate\/prompt\/([^/]+)$/);
@@ -167,6 +180,8 @@ function parseAppUrl(pathname, search) {
 }
 
 function sameRoute(a, b) {
+  const inboxA = organizeInboxOf(a);
+  const inboxB = organizeInboxOf(b);
   return (
     a.mode === b.mode &&
     a.browseKind === b.browseKind &&
@@ -177,8 +192,10 @@ function sameRoute(a, b) {
     (a.mode !== "generate" || (a.generateView || "generate") === (b.generateView || "generate")) &&
     (a.promptCategoryId || "") === (b.promptCategoryId || "") &&
     (a.mode !== "organize" ||
-      ((a.organizeDim || "格式") === (b.organizeDim || "格式") &&
-        (a.organizeBucket || "") === (b.organizeBucket || "")))
+      (inboxA === inboxB &&
+        (inboxA ||
+          ((a.organizeDim || "格式") === (b.organizeDim || "格式") &&
+            (a.organizeBucket || "") === (b.organizeBucket || "")))))
   );
 }
 
@@ -206,6 +223,7 @@ const cases = [
   [{ ...empty, mode: "subscribe" }, "/subscribe"],
   [{ ...empty, mode: "subscribed" }, "/subscribed"],
   [{ ...empty, mode: "created" }, "/created"],
+  [{ ...empty, mode: "collected" }, "/collected"],
   [{ ...empty, mode: "generate", generateView: "generate" }, "/generate"],
   [{ ...empty, mode: "generate", generateView: "prompt" }, "/generate/prompt"],
   [
@@ -227,6 +245,10 @@ const cases = [
   ],
   [{ ...empty, mode: "library", tagFilter: "红" }, "/library?tag=%E7%BA%A2"],
   [{ ...empty, mode: "organize" }, "/organize"],
+  [
+    { ...empty, mode: "organize", organizeInbox: false, organizeDim: "格式" },
+    "/organize?dim=%E6%A0%BC%E5%BC%8F",
+  ],
   [
     { ...empty, mode: "organize", organizeDim: "画幅", organizeBucket: "竖图" },
     "/organize?dim=%E7%94%BB%E5%B9%85&bucket=%E7%AB%96%E5%9B%BE",
@@ -259,7 +281,7 @@ if (appModule("subscribe") !== "subscribe") fail("subscribe 应属订阅配置")
 if (appModule("organize") !== "organize") fail("organize 应属整理");
 if (appModule("collect") !== "collect") fail("collect 应属收藏");
 if (appModule("settings") !== "settings") fail("settings 应属设置");
-for (const m of ["browse", "library", "subscribed", "created"]) {
+for (const m of ["browse", "library", "subscribed", "created", "collected"]) {
   if (appModule(m) !== "library") fail(`${m} 应属素材管理`);
 }
 if (parseAppHref("/library?tag=%E7%BA%A2").tagFilter !== "红") {

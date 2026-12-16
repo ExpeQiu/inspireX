@@ -1,9 +1,12 @@
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type DragEvent as ReactDragEvent,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -267,7 +270,12 @@ type OrganizeResult = {
   scanned: number;
   tagged: number;
   aiUsed?: number;
+  categories?: string[];
 };
+
+function isVideoFile(name: string): boolean {
+  return /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(name);
+}
 
 const ORGANIZE_PREFIX = "整理/";
 
@@ -295,6 +303,22 @@ function organizeGroups(list: Asset[], dim: string, bucket: string | null) {
 
 function contentTagText(tags: string[]): string {
   return tags.filter((tag) => !tag.startsWith(ORGANIZE_PREFIX)).join(" · ");
+}
+
+const HIDDEN_SUBJECT_FOLDERS_KEY = "inspirex.hiddenSubjectFolders";
+
+function readHiddenSubjectFolders(): string[] {
+  try {
+    const raw = localStorage.getItem(HIDDEN_SUBJECT_FOLDERS_KEY);
+    const list = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(list) ? list.filter((name): name is string => typeof name === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeHiddenSubjectFolders(names: string[]) {
+  localStorage.setItem(HIDDEN_SUBJECT_FOLDERS_KEY, JSON.stringify([...new Set(names)]));
 }
 
 function organizeTagText(tags: string[]): string {
@@ -355,6 +379,33 @@ function boundRootOf(
 }
 
 const SIDEBAR_HIDDEN_KEY = "inspirex.sidebarHiddenPaths";
+const GRID_SCALE_KEY = "inspirex.gridScale";
+const GRID_SCALE_MIN = 50;
+const GRID_SCALE_MAX = 200;
+const GRID_CELL_BASE = 148;
+
+function clampGridScale(n: number): number {
+  if (!Number.isFinite(n)) return 100;
+  const stepped = Math.round(n / 10) * 10;
+  return Math.min(GRID_SCALE_MAX, Math.max(GRID_SCALE_MIN, stepped));
+}
+
+function loadGridScale(): number {
+  try {
+    const raw = localStorage.getItem(GRID_SCALE_KEY);
+    if (raw == null || raw.trim() === "") return 100;
+    return clampGridScale(Number(raw));
+  } catch {
+    return 100;
+  }
+}
+
+function thumbSideForScale(scale: number): number {
+  const cell = Math.round((GRID_CELL_BASE * scale) / 100);
+  return Math.min(720, Math.max(240, cell * 2));
+}
+
+const GridScaleContext = createContext(100);
 const FINDER_CUSTOM_KEY = "inspirex.finderCustomTags";
 const FINDER_HIDDEN_KEY = "inspirex.finderHiddenTags";
 const PINNED_FOLDERS_KEY = "inspirex.pinnedFolders";
@@ -507,11 +558,11 @@ function assetSrc(libraryRoot: string, asset: Asset): string | null {
 }
 
 /** 网格用小图：优先库内 thumb，否则走 browse/thumb 缩放。 */
-function assetThumbSrc(libraryRoot: string, asset: Asset): string {
+function assetThumbSrc(libraryRoot: string, asset: Asset, maxSide = 240): string {
   if (asset.thumbPath) {
     return convertFileSrc(assetFile(libraryRoot, asset.thumbPath));
   }
-  return thumbSrc(assetFile(libraryRoot, asset.storedPath), 240);
+  return thumbSrc(assetFile(libraryRoot, asset.storedPath), maxSide);
 }
 
 /** 详情原图：始终用 storedPath。 */
@@ -546,8 +597,14 @@ function linkedSourceLabel(
   volumeRoots: PinnedFolder[],
   localRoots: PinnedFolder[],
   hubRoot: string,
+  classifyRoots: { name: string; path: string }[] = [],
 ): string {
   const p = path.replace(/\/$/, "");
+  const archived = classifyRoots.find((row) => {
+    const root = row.path.replace(/\/$/, "");
+    return root !== "" && (p === root || p.startsWith(`${root}/`));
+  });
+  if (archived) return archived.name;
   const classified = classifyFolderName(p);
   if (classified) return classified;
   const under = (root: string) => {
@@ -607,6 +664,37 @@ function collectSourceOf(url: string): { key: string; label: string } {
   const found = known.find((s) => s.hit);
   if (found) return { key: found.key, label: found.label };
   return { key: host || "other", label: host || "其他" };
+}
+
+function collectCardCopy(asset: Asset): { title: string; tags: string[]; duration?: string } {
+  const tags: string[] = [];
+  let title = "";
+  let duration: string | undefined;
+  for (const raw of (asset.notes || "").split("\n")) {
+    const line = raw.trim();
+    if (!line || line === "收藏" || /^https?:\/\//i.test(line)) continue;
+    const dur = line.match(/^时长\s*(\d+)s$/);
+    if (dur) {
+      duration = `${dur[1]}s`;
+      continue;
+    }
+    if (line.startsWith("#")) {
+      for (const m of line.matchAll(/#([^\s#]+)/g)) {
+        if (!tags.includes(m[1])) tags.push(m[1]);
+      }
+      continue;
+    }
+    if (!title) title = line;
+  }
+  for (const tag of asset.tags || []) {
+    if (tag && !tags.includes(tag)) tags.push(tag);
+  }
+  if (!title) title = asset.filename.replace(/\.[a-z0-9]+$/i, "");
+  return { title, tags: tags.slice(0, 3), duration };
+}
+
+function collectIsVideo(asset: Asset): boolean {
+  return /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(asset.filename);
 }
 
 function collectSourceGroups(rows: CollectArchive[]): { key: string; label: string; count: number }[] {
@@ -876,12 +964,13 @@ function ExternalThumb({
     return () => io.disconnect();
   }, [item.path, large, visible]);
 
+  const gridScale = useContext(GridScaleContext);
   const smallEnough =
     item.kind === "image" &&
     item.fileSize != null &&
     item.fileSize > 0 &&
     item.fileSize <= DIRECT_MAX_BYTES;
-  const thumb = visible ? thumbSrc(item.path, large ? 960 : 240) : null;
+  const thumb = visible ? thumbSrc(item.path, large ? 960 : thumbSideForScale(gridScale)) : null;
   const original = convertFileSrc(item.path);
   const gridSrc = useOrig && smallEnough ? original : thumb;
 
@@ -1088,6 +1177,72 @@ function LoadMoreTrigger({
   );
 }
 
+function ZoomDock({
+  scale,
+  onScale,
+}: {
+  scale: number;
+  onScale: (n: number) => void;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [near, setNear] = useState(false);
+
+  useEffect(() => {
+    const nearPx = 72;
+    const onMove = (e: MouseEvent) => {
+      const el = ref.current;
+      if (!el) return;
+      const box = el.getBoundingClientRect();
+      const dx = Math.max(box.left - e.clientX, 0, e.clientX - box.right);
+      const dy = Math.max(box.top - e.clientY, 0, e.clientY - box.bottom);
+      const next = Math.hypot(dx, dy) <= nearPx;
+      setNear((cur) => (cur === next ? cur : next));
+    };
+    const onLeave = () => setNear(false);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("blur", onLeave);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("blur", onLeave);
+    };
+  }, []);
+
+  return (
+    <div
+      ref={ref}
+      className={`zoom-dock${near ? " is-near" : ""}`}
+      role="group"
+      aria-label="图片显示比例"
+    >
+      <button type="button" aria-label="缩小" onClick={() => onScale(scale - 10)}>
+        −
+      </button>
+      <input
+        type="range"
+        min={GRID_SCALE_MIN}
+        max={GRID_SCALE_MAX}
+        step={10}
+        value={scale}
+        aria-valuemin={GRID_SCALE_MIN}
+        aria-valuemax={GRID_SCALE_MAX}
+        aria-valuenow={scale}
+        aria-valuetext={`${scale}%`}
+        onChange={(e) => onScale(Number(e.target.value))}
+      />
+      <span
+        className="zoom-dock-label"
+        title="双击恢复 100%"
+        onDoubleClick={() => onScale(100)}
+      >
+        {scale}%
+      </span>
+      <button type="button" aria-label="放大" onClick={() => onScale(scale + 10)}>
+        +
+      </button>
+    </div>
+  );
+}
+
 export default function App() {
   const bootRef = useRef(parseAppUrl(window.location.pathname, window.location.search));
   const boot = bootRef.current;
@@ -1123,6 +1278,8 @@ export default function App() {
   const [tags, setTags] = useState<Tag[]>([]);
   const [folderId, setFolderId] = useState<string | null>(null);
   const [viewFolderId, setViewFolderId] = useState<string | null>(boot.viewFolderId);
+  const viewFolderIdRef = useRef(viewFolderId);
+  viewFolderIdRef.current = viewFolderId;
   const [folderAssets, setFolderAssets] = useState<Asset[]>([]);
   const [folderMedia, setFolderMedia] = useState<ExternalItem[]>([]);
   const [libSelected, setLibSelected] = useState<Set<string>>(() => new Set());
@@ -1134,6 +1291,11 @@ export default function App() {
   const [organizeBucket, setOrganizeBucket] = useState<string | null>(
     boot.mode === "organize" ? boot.organizeBucket ?? null : null,
   );
+  const [organizeInbox, setOrganizeInbox] = useState(
+    boot.mode !== "organize" || boot.organizeInbox !== false,
+  );
+  const [categorizedIds, setCategorizedIds] = useState<Set<string>>(() => new Set());
+  const libAnchorRef = useRef<string | null>(null);
   const [photosPerson, setPhotosPerson] = useState<string | null>(null);
   const [photosPlace, setPhotosPlace] = useState<string | null>(null);
   const [photosTaxonomy, setPhotosTaxonomy] = useState<PhotosTaxonomy | null>(null);
@@ -1224,6 +1386,16 @@ export default function App() {
   const libraryLoadLockRef = useRef(false);
   libraryMediaRef.current = libraryMedia;
   const mainRef = useRef<HTMLElement | null>(null);
+  const [gridScale, setGridScale] = useState(loadGridScale);
+  const setGridScalePersist = useCallback((n: number) => {
+    const next = clampGridScale(n);
+    setGridScale(next);
+    try {
+      localStorage.setItem(GRID_SCALE_KEY, String(next));
+    } catch {
+      /* 比例只影响当前会话 */
+    }
+  }, []);
   const browseAnchorRef = useRef<string | null>(null);
   const tagFilterRef = useRef<string | null>(null);
   tagFilterRef.current = tagFilter;
@@ -1282,10 +1454,12 @@ export default function App() {
     promptCategoryId,
     organizeDim,
     organizeBucket,
+    organizeInbox,
   });
   const inCreated =
     mode === "created" || (mode === "generate" && generateView === "created");
   const inSubscribed = mode === "subscribed";
+  const inCollected = mode === "collected";
 
   useEffect(() => {
     if (skipUrlSync.current) {
@@ -1316,6 +1490,7 @@ export default function App() {
       mode === "browse" ||
       mode === "subscribed" ||
       mode === "created" ||
+      mode === "collected" ||
       mode === "organize"
     ) {
       setLastNavModule("library");
@@ -1347,6 +1522,7 @@ export default function App() {
       setColorFilter(next.colorFilter);
       setOrganizeDim(parseOrganizeDim(next.organizeDim));
       setOrganizeBucket(next.mode === "organize" ? next.organizeBucket ?? null : null);
+      setOrganizeInbox(next.mode !== "organize" || next.organizeInbox !== false);
       setPicked(null);
       setSelected(null);
       if (next.browsePath) {
@@ -1611,6 +1787,33 @@ export default function App() {
     );
   }, []);
 
+  const pullSubjectFolders = useCallback(async () => {
+    const linked = await invoke<number>("sync_subject_folders", {
+      skip: readHiddenSubjectFolders(),
+    });
+    const folds = await invoke<Folder[]>("list_folders");
+    setFolders(folds);
+    const openId = viewFolderIdRef.current;
+    if (openId) {
+      try {
+        const contents = await invoke<FolderContents>("list_folder_contents", {
+          folderId: openId,
+        });
+        setFolderAssets(contents.assets);
+        setFolderMedia(contents.media);
+      } catch (e) {
+        console.warn("[inspirex]", {
+          event: "subject_folders_view_fail",
+          err: String(e),
+        });
+      }
+    }
+    if (linked > 0) {
+      console.info("[inspirex]", { event: "subject_folders_sync", linked });
+    }
+    return linked;
+  }, []);
+
   const refreshSources = useCallback(async () => {
     const list = await invoke<Source[]>("list_sources");
     setSources(list);
@@ -1751,6 +1954,39 @@ export default function App() {
     setAssets(list);
     console.info("[inspirex]", {
       event: "created_source_list",
+      count: list.length,
+      tag: tagFilter,
+    });
+  }, [tagFilter]);
+
+  const refreshCollectedShelf = useCallback(async () => {
+    const [lib, folds, tagList] = await Promise.all([
+      invoke<LibraryInfo>("get_library_info"),
+      invoke<Folder[]>("list_folders"),
+      invoke<Tag[]>("list_tags"),
+    ]);
+    setInfo(lib);
+    setFolders(folds);
+    setTags(tagList);
+    setLibraryMedia([]);
+    setLibraryMediaTruncated(false);
+    setLibraryMediaTotal(0);
+    let list: Asset[];
+    if (tagFilter) {
+      const tagged = await invoke<Asset[]>("search_assets", {
+        query: { tag: tagFilter, useClip: false, limit: 400 },
+      });
+      list = tagged.filter((a) => a.sourceKind === "collect");
+    } else {
+      list = await invoke<Asset[]>("list_assets", {
+        sourceKind: "collect",
+        sourceRef: null,
+        limit: 400,
+      });
+    }
+    setAssets(list);
+    console.info("[inspirex]", {
+      event: "collected_shelf",
       count: list.length,
       tag: tagFilter,
     });
@@ -2011,6 +2247,7 @@ export default function App() {
         if (mode === "library") await refreshLibrary();
         else if (inCreated) await refreshCreatedResults();
         else if (mode === "subscribed") await refreshSubscribeResults(sourceFilterId);
+        else if (mode === "collected") await refreshCollectedShelf();
         else if (mode === "generate") await refreshGenerateResults(genFilterId);
       } catch (e) {
         setStatus(`标签失败: ${e}`);
@@ -2026,6 +2263,7 @@ export default function App() {
       refreshLibrary,
       refreshCreatedResults,
       refreshSubscribeResults,
+      refreshCollectedShelf,
       refreshGenerateResults,
       sourceFilterId,
       genFilterId,
@@ -2206,14 +2444,23 @@ export default function App() {
   const [organizeAction, setOrganizeAction] = useState<"" | "rules" | "ai">("");
 
   const applyOrganizeList = async () => {
-    const [lib, list, tagList] = await Promise.all([
+    const [lib, list, tagList, folds] = await Promise.all([
       invoke<LibraryInfo>("get_library_info"),
       invoke<Asset[]>("list_assets", { limit: 2000 }),
       invoke<Tag[]>("list_tags"),
+      invoke<Folder[]>("list_folders"),
     ]);
+    let memberIds: string[] = [];
+    try {
+      memberIds = await invoke<string[]>("list_categorized_asset_ids");
+    } catch (e) {
+      console.warn("[inspirex]", { event: "categorized_ids_fail", err: String(e) });
+    }
     setInfo(lib);
     setAssets(list);
     setTags(tagList);
+    setCategorizedIds(new Set(memberIds));
+    setFolders(folds);
     setLibraryMedia([]);
     setLibraryMediaTruncated(false);
     setLibraryMediaTotal(0);
@@ -2243,21 +2490,34 @@ export default function App() {
   }, []);
 
   const organizeWithAi = useCallback(async () => {
+    const ids = libSelected.size > 0 ? [...libSelected] : selected ? [selected.id] : [];
+    if (ids.length === 0) {
+      setStatus("请先勾选一张或多张图片，再做 AI 打标");
+      return;
+    }
     setBusy(true);
     setOrganizeAction("ai");
-    setStatus("AI 正在看图，按主体打标签…");
+    setStatus(`AI 正在看勾选的 ${ids.length} 张图…`);
     try {
-      const result = await invoke<OrganizeResult>("organize_subjects_ai");
+      const result = await invoke<OrganizeResult>("organize_subjects_ai", {
+        assetIds: ids,
+        skip: readHiddenSubjectFolders(),
+      });
       await applyOrganizeList();
+      const names = result.categories ?? [];
       console.info("[inspirex]", {
         event: "organize_ai_done",
         run_id: result.runId,
         scanned: result.scanned,
         tagged: result.tagged,
         ai_used: result.aiUsed ?? 0,
+        categories: names,
       });
+      setLibSelected(new Set());
       setStatus(
-        `已打标 ${result.tagged} 张 · 看图 ${result.aiUsed ?? 0} 张 · run_id=${result.runId}`,
+        names.length
+          ? `已打标 ${result.tagged} 张，写入分类 ${names.join("、")} · run_id=${result.runId}`
+          : `已打标 ${result.tagged} 张 · 看图 ${result.aiUsed ?? 0} 张 · run_id=${result.runId}`,
       );
     } catch (e) {
       setStatus(`AI打标失败: ${e}`);
@@ -2265,12 +2525,23 @@ export default function App() {
       setOrganizeAction("");
       setBusy(false);
     }
+  }, [libSelected, selected]);
+
+  const loadOrganize = useCallback(async () => {
+    setBusy(true);
+    try {
+      await applyOrganizeList();
+    } catch (e) {
+      setStatus(`整理列表失败: ${e}`);
+    } finally {
+      setBusy(false);
+    }
   }, []);
 
   useEffect(() => {
     if (mode !== "organize") return;
-    refreshOrganize().catch((e) => setStatus(String(e)));
-  }, [mode, refreshOrganize]);
+    loadOrganize().catch((e) => setStatus(String(e)));
+  }, [mode, loadOrganize]);
 
   useEffect(() => {
     if (viewFolderId) {
@@ -2295,6 +2566,10 @@ export default function App() {
       refreshCollect().catch((e) => setStatus(String(e)));
       return;
     }
+    if (mode === "collected") {
+      refreshCollectedShelf().catch((e) => setStatus(String(e)));
+      return;
+    }
     if (mode === "cloud") {
       refreshCloud(browsePath).catch((e) => setStatus(String(e)));
       return;
@@ -2317,7 +2592,7 @@ export default function App() {
     }
     refreshBrowse(browsePath).catch((e) => setStatus(String(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅随导航/筛选变化加载，避免死循环
-  }, [mode, generateView, folderId, tagFilter, colorFilter, photosPerson, photosPlace, browsePath, browseKind, sourceFilterId, genFilterId, viewFolderId, refreshCollect, refreshCloud, linkedFolderFilter]);
+  }, [mode, generateView, folderId, tagFilter, colorFilter, photosPerson, photosPlace, browsePath, browseKind, sourceFilterId, genFilterId, viewFolderId, refreshCollect, refreshCollectedShelf, refreshCloud, linkedFolderFilter]);
 
   useEffect(() => {
     if (mode !== "subscribe" && mode !== "subscribed") return;
@@ -2908,6 +3183,10 @@ export default function App() {
           await refreshCollect();
           return;
         }
+        if (mode === "collected") {
+          await refreshCollectedShelf();
+          return;
+        }
         if (mode === "subscribe" || inSubscribed) {
           await refreshSubscribeResults(sourceFilterId);
           return;
@@ -2921,7 +3200,7 @@ export default function App() {
       const list = await invoke<Asset[]>("search_assets", {
         query: {
           text: query || null,
-          folderId: inCreated || inSubscribed || mode !== "library" ? null : folderId,
+          folderId: inCreated || inSubscribed || inCollected || mode !== "library" ? null : folderId,
           useClip,
           limit: 100,
         },
@@ -2934,14 +3213,14 @@ export default function App() {
                 (a.sourceKind === "web" || a.sourceKind === "plugin") &&
                 (!sourceFilterId || a.sourceRef === sourceFilterId),
             )
-          : mode === "collect"
+          : mode === "collect" || inCollected
             ? list.filter((a) => {
                 if (a.sourceKind !== "collect") return false;
-                if (!collectSource) return true;
+                if (inCollected || !collectSource) return true;
                 return Boolean(a.sourceRef && collectSourceIds?.has(a.sourceRef));
               })
           : list;
-      if (inCreated || inSubscribed) {
+      if (inCreated || inSubscribed || inCollected) {
         setLibraryMedia([]);
         setLibraryMediaTruncated(false);
         setLibraryMediaTotal(0);
@@ -2986,7 +3265,10 @@ export default function App() {
     if (!name) return;
     try {
       const folder = await invoke<Folder>("create_folder", { name });
-      await refreshFolders();
+      writeHiddenSubjectFolders(
+        readHiddenSubjectFolders().filter((n) => n !== folder.name),
+      );
+      await pullSubjectFolders();
       setStatus(`已在灵犀创建「${folder.name}」（未改动来源目录）。勾选图片后点旁 + 放入`);
     } catch (e) {
       setStatus(`创建分类失败: ${e}`);
@@ -3009,6 +3291,7 @@ export default function App() {
         setFolderAssets([]);
         setFolderMedia([]);
       }
+      writeHiddenSubjectFolders([...readHiddenSubjectFolders(), f.name]);
       await refreshFolders();
       if (mode === "library" && !viewFolderId) await refreshLibrary();
       if (inCreated) await refreshCreatedResults();
@@ -3081,12 +3364,28 @@ export default function App() {
   };
 
   const toggleLibSelect = (id: string) => {
+    libAnchorRef.current = id;
     setLibSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+  };
+
+  const selectOrganizeRange = (toId: string, ids: string[]) => {
+    const anchor = libAnchorRef.current ?? toId;
+    const i1 = ids.indexOf(anchor);
+    const i2 = ids.indexOf(toId);
+    if (i1 < 0 || i2 < 0) {
+      setLibSelected(new Set([toId]));
+      libAnchorRef.current = toId;
+      return;
+    }
+    const lo = Math.min(i1, i2);
+    const hi = Math.max(i1, i2);
+    setLibSelected(new Set(ids.slice(lo, hi + 1)));
+    libAnchorRef.current = toId;
   };
 
   const openAssetDetail = (a: Asset) => {
@@ -3119,6 +3418,7 @@ export default function App() {
     setSelected({ ...selected, tags: nextTags });
     if (inCreated) await refreshCreatedResults();
     else if (inSubscribed) await refreshSubscribeResults(sourceFilterId);
+    else if (inCollected) await refreshCollectedShelf();
     else await refreshLibrary();
     setStatus(`已更新标签: ${nextTags.join(", ") || "(空)"}`);
   };
@@ -3139,6 +3439,7 @@ export default function App() {
     });
     if (inCreated) await refreshCreatedResults();
     else if (inSubscribed) await refreshSubscribeResults(sourceFilterId);
+    else if (inCollected) await refreshCollectedShelf();
     else await refreshLibrary();
     setStatus("已保存出处 / 笔记");
   };
@@ -3154,6 +3455,7 @@ export default function App() {
     setSelected({ ...selected, folderId: nextFolderId });
     if (inCreated) await refreshCreatedResults();
     else if (inSubscribed) await refreshSubscribeResults(sourceFilterId);
+    else if (inCollected) await refreshCollectedShelf();
     else await refreshLibrary();
     setStatus(nextFolderId ? "已移入分类" : "已移出分类");
   };
@@ -3172,6 +3474,7 @@ export default function App() {
       setSelected(null);
       if (inCreated) await refreshCreatedResults();
       else if (mode === "subscribed") await refreshSubscribeResults(sourceFilterId);
+      else if (mode === "collected") await refreshCollectedShelf();
       else await refreshLibrary();
       setStatus(
         result.deleted
@@ -3181,7 +3484,7 @@ export default function App() {
     } catch (e) {
       setStatus(`删除失败: ${e}`);
     }
-  }, [selected, refreshLibrary, refreshCreatedResults, refreshSubscribeResults, sourceFilterId, mode]);
+  }, [selected, refreshLibrary, refreshCreatedResults, refreshSubscribeResults, refreshCollectedShelf, sourceFilterId, mode]);
 
   const onDragAsset = async (asset: Asset, e: MouseEvent) => {
     e.preventDefault();
@@ -3881,6 +4184,9 @@ export default function App() {
       const src = sourceFilterId ? sources.find((s) => s.id === sourceFilterId) : null;
       return `订阅源${src ? ` · ${src.name}` : ""} · 入库 ${assets.length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
     }
+    if (mode === "collected") {
+      return `收藏 · 入库 ${assets.length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
+    }
     if (mode === "cloud") {
       const n = (listing?.media.length ?? 0) + (listing?.folders.length ?? 0);
       return `云盘 · ${n} 项 · ${cloudPath || "…"} · 同步在百度网盘客户端配置`;
@@ -3894,6 +4200,10 @@ export default function App() {
       return "AI 服务 · 文本 / 图片 / 视频";
     }
     if (mode === "organize") {
+      if (organizeInbox) {
+        const n = assets.filter((a) => !categorizedIds.has(a.id) && !isVideoFile(a.filename)).length;
+        return `整理 · 未分类 · ${n} 张（勾选后 AI 打标，写入同名分类）`;
+      }
       const focus = organizeBucket ? `${organizeDim} · ${organizeBucket}` : organizeDim;
       return `整理 · ${focus} · 入库 ${assets.length}（主体 / 来源 / 媒体类型，以及格式 / 画幅 / 形态 / 色系；不移动原文件）`;
     }
@@ -3962,6 +4272,8 @@ export default function App() {
     promptCategoryId,
     organizeDim,
     organizeBucket,
+    organizeInbox,
+    categorizedIds,
     cloudPath,
     listing?.media.length,
     listing?.folders.length,
@@ -3982,6 +4294,12 @@ export default function App() {
             : currentModule === "organize"
               ? "organize"
               : "library";
+  useEffect(() => {
+    if (sidebarModule !== "library") return;
+    pullSubjectFolders().catch((e) => {
+      console.warn("[inspirex]", { event: "subject_folders_sync_fail", err: String(e) });
+    });
+  }, [sidebarModule, pullSubjectFolders]);
   const organizeSidebar = useMemo(() => {
     return ORGANIZE_DIMS.map((dim) => {
       const counts = new Map<string, number>();
@@ -4097,6 +4415,8 @@ export default function App() {
       if (mode === "organize") return;
       console.info("[inspirex]", { event: "module_switch", module: "organize" });
       setMode("organize");
+      setOrganizeInbox(true);
+      setOrganizeBucket(null);
       setViewFolderId(null);
       setFolderId(null);
       setTagFilter(null);
@@ -4117,6 +4437,7 @@ export default function App() {
     colorFilter: null,
     organizeDim,
     organizeBucket,
+    organizeInbox,
   });
 
   const goCloudModule = (e: MouseEvent<HTMLAnchorElement>) => {
@@ -4152,8 +4473,21 @@ export default function App() {
     });
   };
 
+  const inboxAssets = assets.filter((a) => !categorizedIds.has(a.id) && !isVideoFile(a.filename));
+  const organizeVisibleIds = (
+    organizeInbox
+      ? inboxAssets
+      : organizeGroups(assets, organizeDim, organizeBucket).flatMap((group) => group.items)
+  ).map((a) => a.id);
+  const gridThumbSide = thumbSideForScale(gridScale);
+  const selecting = browseSelected.size > 0 || libSelected.size > 0;
+  const mainStyle = {
+    "--grid-min": `${Math.round((GRID_CELL_BASE * gridScale) / 100)}px`,
+  } as CSSProperties;
+
   return (
-    <div className={`app ${detailOpen ? "app-detail-open" : ""}`}>
+    <GridScaleContext.Provider value={gridScale}>
+    <div className={`app ${detailOpen ? "app-detail-open" : ""} ${selecting ? "app-selecting" : ""}`}>
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-name">灵犀</div>
@@ -4163,12 +4497,24 @@ export default function App() {
         <div className="sidebar-nav">
         {sidebarModule === "organize" ? (
         <>
+          <button
+            type="button"
+            className={`nav-item ${organizeInbox ? "active" : ""}`}
+            onClick={() => {
+              setOrganizeInbox(true);
+              setOrganizeBucket(null);
+            }}
+          >
+            未分类
+            <span className="nav-count">{inboxAssets.length}</span>
+          </button>
           {organizeSidebar.map((group) => (
             <NavSection
               key={group.dim}
               title={group.dim}
-              open={!!navOpen[`org-${group.dim}`] || organizeDim === group.dim}
+              open={!!navOpen[`org-${group.dim}`] || (!organizeInbox && organizeDim === group.dim)}
               onToggle={() => {
+                setOrganizeInbox(false);
                 setOrganizeDim(group.dim);
                 setOrganizeBucket(null);
                 toggleNav(`org-${group.dim}`);
@@ -4176,8 +4522,9 @@ export default function App() {
             >
               <button
                 type="button"
-                className={`nav-item ${organizeDim === group.dim && !organizeBucket ? "active" : ""}`}
+                className={`nav-item ${!organizeInbox && organizeDim === group.dim && !organizeBucket ? "active" : ""}`}
                 onClick={() => {
+                  setOrganizeInbox(false);
                   setOrganizeDim(group.dim);
                   setOrganizeBucket(null);
                 }}
@@ -4190,9 +4537,10 @@ export default function App() {
                   key={label}
                   type="button"
                   className={`nav-item ${
-                    organizeDim === group.dim && organizeBucket === label ? "active" : ""
+                    !organizeInbox && organizeDim === group.dim && organizeBucket === label ? "active" : ""
                   }`}
                   onClick={() => {
+                    setOrganizeInbox(false);
                     setOrganizeDim(group.dim);
                     setOrganizeBucket(label);
                   }}
@@ -4416,9 +4764,24 @@ export default function App() {
           AI创作
         </a>
         <a
-          className={`nav-item ${mode === "collect" && !viewFolderId ? "active" : ""}`}
-          href={PATHS.collect}
-          onClick={goCollectModule}
+          className={`nav-item ${mode === "collected" && !viewFolderId ? "active" : ""}`}
+          href={PATHS.collected}
+          onClick={(e) =>
+            spaNav(e, () => {
+              setShowLinkedFolders(false);
+              setMode("collected");
+              setViewFolderId(null);
+              setSelected(null);
+              setPicked(null);
+              setPickedGen(null);
+              setFolderId(null);
+              setTagFilter(null);
+              setColorFilter(null);
+              setQuery("");
+              setStatus("");
+              console.info("[inspirex]", { event: "library_source", source: "collect" });
+            })
+          }
         >
           收藏
         </a>
@@ -4947,7 +5310,7 @@ export default function App() {
         </a>
       </aside>
 
-      <main className="main" ref={mainRef}>
+      <main className="main" ref={mainRef} style={mainStyle}>
         <header className="toolbar">
           <nav className="module-tabs" aria-label="一级模块">
             <a
@@ -5280,6 +5643,14 @@ export default function App() {
                     刷新
                   </button>
                 </>
+              ) : inCollected ? (
+                <button
+                  type="button"
+                  onClick={() => refreshCollectedShelf().catch((e) => setStatus(String(e)))}
+                  disabled={busy}
+                >
+                  刷新
+                </button>
               ) : (
                 <>
                   {browseKind === "hub" ? (
@@ -5429,7 +5800,7 @@ export default function App() {
                       title="单击详情 · 拖动可拖出"
                     >
                       <RatioThumb
-                        src={libraryRoot ? assetThumbSrc(libraryRoot, a) : null}
+                        src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
                         alt={a.filename}
                         cacheKey={a.id}
                         width={a.width}
@@ -5616,30 +5987,51 @@ export default function App() {
           <section className="organize-board">
             {assets.length === 0 ? (
               <div className="empty">
-                <p>还没有入库图片。先在素材库导入，再按主体、来源、媒体类型和画面样式自动归类。</p>
+                <p>还没有入库图片。先在素材库导入，再回到这里勾选未分类图片做 AI 打标。</p>
               </div>
-            ) : (
-              organizeGroups(assets, organizeDim, organizeBucket).map((group) => (
-                <section key={group.label} className="organize-group">
-                  <h2>
-                    {organizeDim} · {group.label}
-                    <span className="nav-count">{group.items.length}</span>
-                  </h2>
-                  <div className="grid">
-                    {group.items.map((a) => (
+            ) : organizeInbox ? (
+              inboxAssets.length === 0 ? (
+                <div className="empty">
+                  <p>未分类的图片都已写入分类。</p>
+                  <p className="hint">侧栏可以按主体、格式等维度回看；新入库、还没进分类的图片会出现在这里。</p>
+                </div>
+              ) : (
+                <div className="grid">
+                  {inboxAssets.map((a) => (
+                    <div
+                      key={a.id}
+                      className={`card ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
+                      style={{ borderColor: a.dominantColor || "transparent" }}
+                    >
                       <button
-                        key={a.id}
                         type="button"
-                        className={`card ${selected?.id === a.id ? "card-active" : ""}`}
-                        onClick={() => {
-                          setPicked(null);
-                          setSelected(a);
+                        className="card-check"
+                        title="勾选 / 取消（Shift 连选）"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (e.shiftKey) {
+                            selectOrganizeRange(a.id, organizeVisibleIds);
+                            return;
+                          }
+                          toggleLibSelect(a.id);
                         }}
-                        title={organizeTagText(a.tags)}
-                        style={{ borderColor: a.dominantColor || "transparent" }}
+                      >
+                        {libSelected.has(a.id) ? "✓" : ""}
+                      </button>
+                      <button
+                        type="button"
+                        className="card-body"
+                        title={organizeTagText(a.tags) || a.filename}
+                        onClick={(e) => {
+                          if (e.shiftKey) {
+                            selectOrganizeRange(a.id, organizeVisibleIds);
+                            return;
+                          }
+                          openAssetDetail(a);
+                        }}
                       >
                         <RatioThumb
-                          src={libraryRoot ? assetSrc(libraryRoot, a) : null}
+                          src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
                           alt={a.filename}
                           cacheKey={a.id}
                           width={a.width}
@@ -5648,23 +6040,78 @@ export default function App() {
                         />
                         <div className="card-meta">
                           <span className="name">{a.filename}</span>
-                          <span className="badge">
-                            {contentTagText(a.tags)
-                              ? `${group.label} · ${contentTagText(a.tags)}`
-                              : group.label}
-                          </span>
+                          <span className="badge">未分类</span>
                         </div>
                       </button>
-                    ))}
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : (
+              <>
+                {organizeGroups(assets, organizeDim, organizeBucket).map((group) => (
+                  <section key={group.label} className="organize-group">
+                    <h2>
+                      {organizeDim} · {group.label}
+                      <span className="nav-count">{group.items.length}</span>
+                    </h2>
+                    <div className="grid">
+                      {group.items.map((a) => (
+                        <div
+                          key={a.id}
+                          className={`card ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
+                          style={{ borderColor: a.dominantColor || "transparent" }}
+                        >
+                          <button
+                            type="button"
+                            className="card-check"
+                            title="勾选 / 取消（Shift 连选）"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (e.shiftKey) {
+                                selectOrganizeRange(a.id, organizeVisibleIds);
+                                return;
+                              }
+                              toggleLibSelect(a.id);
+                            }}
+                          >
+                            {libSelected.has(a.id) ? "✓" : ""}
+                          </button>
+                          <button
+                            type="button"
+                            className="card-body"
+                            title={organizeTagText(a.tags)}
+                            onClick={() => openAssetDetail(a)}
+                          >
+                            <RatioThumb
+                              src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
+                              alt={a.filename}
+                              cacheKey={a.id}
+                              width={a.width}
+                              height={a.height}
+                              background={a.dominantColor || undefined}
+                            />
+                            <div className="card-meta">
+                              <span className="name">{a.filename}</span>
+                              <span className="badge">
+                                {contentTagText(a.tags)
+                                  ? `${group.label} · ${contentTagText(a.tags)}`
+                                  : group.label}
+                              </span>
+                            </div>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                ))}
+                {organizeGroups(assets, organizeDim, organizeBucket).length === 0 ? (
+                  <div className="empty">
+                    <p>这一维还没有可归类的图片。</p>
                   </div>
-                </section>
-              ))
+                ) : null}
+              </>
             )}
-            {assets.length > 0 && organizeGroups(assets, organizeDim, organizeBucket).length === 0 ? (
-              <div className="empty">
-                <p>这一维还没有可归类的图片。</p>
-              </div>
-            ) : null}
           </section>
         ) : mode === "cloud" ? (
           <section className="grid">
@@ -5740,7 +6187,7 @@ export default function App() {
                 收藏
               </button>
             </div>
-            <section className="grid">
+            <section className="grid collect-grid">
               {collectAssets.length === 0 ? (
                 <div className="empty">
                   <p>
@@ -5750,34 +6197,47 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                collectAssets.map((a) => (
-                  <button
-                    key={a.id}
-                    type="button"
-                    className={`card ${selected?.id === a.id ? "card-active" : ""}`}
-                    onPointerDown={(e) => onLibCardPointerDown(a, e)}
-                    onPointerMove={onLibCardPointerMove}
-                    onPointerUp={() => onLibCardPointerUp(a)}
-                    onPointerCancel={onLibCardPointerCancel}
-                    title={a.sourceUrl || a.filename}
-                    style={{ borderColor: a.dominantColor || "transparent" }}
-                  >
-                    <RatioThumb
-                      src={libraryRoot ? assetSrc(libraryRoot, a) : null}
-                      alt={a.filename}
-                      cacheKey={a.id}
-                      width={a.width}
-                      height={a.height}
-                      background={a.dominantColor || undefined}
-                    />
-                    <div className="card-meta">
-                      <span className="name">{a.filename}</span>
-                      <span className="badge">
-                        {/\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(a.filename) ? "VIDEO" : "IMG"}
-                      </span>
-                    </div>
-                  </button>
-                ))
+                collectAssets.map((a) => {
+                  const copy = collectCardCopy(a);
+                  const video = collectIsVideo(a);
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      className={`card collect-card ${selected?.id === a.id ? "card-active" : ""}`}
+                      onPointerDown={(e) => onLibCardPointerDown(a, e)}
+                      onPointerMove={onLibCardPointerMove}
+                      onPointerUp={() => onLibCardPointerUp(a)}
+                      onPointerCancel={onLibCardPointerCancel}
+                      title={copy.title}
+                    >
+                      <div className="collect-cover">
+                        <RatioThumb
+                          src={libraryRoot ? assetSrc(libraryRoot, a) : null}
+                          alt={copy.title}
+                          cacheKey={a.id}
+                          width={a.width}
+                          height={a.height}
+                          background={a.dominantColor || undefined}
+                        />
+                        {video ? (
+                          <span className="thumb-play" aria-hidden>
+                            ▶
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="collect-title">{copy.title}</p>
+                      {copy.tags.length > 0 || copy.duration ? (
+                        <p className="collect-chips">
+                          {copy.tags.map((tag) => (
+                            <span key={tag}>{tag}</span>
+                          ))}
+                          {copy.duration ? <span>{copy.duration}</span> : null}
+                        </p>
+                      ) : null}
+                    </button>
+                  );
+                })
               )}
             </section>
           </section>
@@ -5960,7 +6420,7 @@ export default function App() {
                         title="单击详情 · 拖动可拖出"
                       >
                         <RatioThumb
-                          src={libraryRoot ? assetThumbSrc(libraryRoot, a) : null}
+                          src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
                           alt={a.filename}
                           cacheKey={a.id}
                           width={a.width}
@@ -6396,7 +6856,7 @@ export default function App() {
                       style={{ borderColor: a.dominantColor || "transparent" }}
                     >
                       <RatioThumb
-                        src={libraryRoot ? assetThumbSrc(libraryRoot, a) : null}
+                        src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
                         alt={a.filename}
                         cacheKey={a.id}
                         width={a.width}
@@ -6465,18 +6925,20 @@ export default function App() {
                   {linkedFolderFilter
                     ? "所选文件夹里没有可显示的图片或视频。"
                     : tagFilter
-                    ? `没有带「${tagFilter}」标签的${mode === "generate" && generateView === "created" ? "AI作品" : inCreated ? "AI创作" : inSubscribed ? "订阅图片" : "素材"}。点开一张图，再点标签旁 + 即可贴上。`
+                    ? `没有带「${tagFilter}」标签的${mode === "generate" && generateView === "created" ? "AI作品" : inCreated ? "AI创作" : inSubscribed ? "订阅图片" : inCollected ? "收藏" : "素材"}。点开一张图，再点标签旁 + 即可贴上。`
                     : inSubscribed
                       ? sourceFilterId
                         ? "这个订阅源还没有入库图片。回到「订阅」拉取，或看全部订阅源。"
                         : "还没有订阅入库的图片。到顶部「订阅」添加 RSS、公开网页或 Pinterest 看板。"
+                      : inCollected
+                      ? "还没有收藏入库的图片。到顶部「收藏」粘贴一条链接后，会出现在这里和全部素材。"
                       : inCreated
                       ? mode === "generate" && generateView === "created"
                         ? "还没有入库的 AI 作品。在 AI生图 生成并入库后，会出现在这里和全部素材。"
                         : "还没有入库的 AI 创作。在 AI生图 生成并入库后，会出现在这里和全部素材。"
                       : "还没有可展示的图片。外置卷 / 本地库 / 中转站用「追加文件夹」绑定后会显示在这里；订阅、插件、AI创作入库后也会出现。"}
                 </p>
-                {inCreated || inSubscribed ? null : (
+                {inCreated || inSubscribed || inCollected ? null : (
                 <p className="hint">外置卷 / 本地库 / 中转站只链接原文件，不另存副本</p>
                 )}
               </div>
@@ -6511,7 +6973,7 @@ export default function App() {
                       <div className="card-meta">
                         <span className="name">{m.name}</span>
                         <span className="badge">
-                          {linkedSourceLabel(m.path, volumeRoots, localRoots, hubRoot)}
+                          {linkedSourceLabel(m.path, volumeRoots, localRoots, hubRoot, classifyFolders)}
                         </span>
                       </div>
                     </button>
@@ -6544,7 +7006,7 @@ export default function App() {
                     title="单击详情 · 拖动可拖出到其他应用"
                   >
                     <RatioThumb
-                      src={libraryRoot ? assetThumbSrc(libraryRoot, a) : null}
+                      src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
                       alt={a.filename}
                       cacheKey={a.id}
                       width={a.width}
@@ -6608,6 +7070,9 @@ export default function App() {
             </span>
           </div>
         ) : null}
+        {mode === "settings" ? null : (
+          <ZoomDock scale={gridScale} onScale={setGridScalePersist} />
+        )}
       </main>
 
       {detailOpen ? (
@@ -6909,5 +7374,6 @@ export default function App() {
         />
       ) : null}
     </div>
+    </GridScaleContext.Provider>
   );
 }

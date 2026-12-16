@@ -1,6 +1,6 @@
 /** 浏览器主界面子页面路径（localhost:1420/…）。 */
 
-export type Mode = "browse" | "library" | "subscribe" | "subscribed" | "created" | "generate" | "settings" | "organize" | "collect" | "cloud";
+export type Mode = "browse" | "library" | "subscribe" | "subscribed" | "created" | "collected" | "generate" | "settings" | "organize" | "collect" | "cloud";
 export type BrowseKind = "volumes" | "local" | "hub";
 export type AppModule = "library" | "organize" | "generate" | "collect" | "cloud" | "subscribe" | "settings";
 export const ORGANIZE_DIMS = ["主体", "来源", "媒体类型", "格式", "画幅", "形态", "色系"] as const;
@@ -23,6 +23,8 @@ export type RouteState = {
   promptCategoryId?: string | null;
   organizeDim?: OrganizeDim;
   organizeBucket?: string | null;
+  /** 整理页默认：只看还没放进虚拟分类的图片。显式 false 才进入维度分组。 */
+  organizeInbox?: boolean;
 };
 
 const VIRTUAL_PREFIX = "inspirex://";
@@ -35,6 +37,7 @@ export const PATHS = {
   subscribe: "/subscribe",
   subscribed: "/subscribed",
   created: "/created",
+  collected: "/collected",
   generate: "/generate",
   generatePrompt: "/generate/prompt",
   generateCreated: "/generate/created",
@@ -44,7 +47,7 @@ export const PATHS = {
   organize: "/organize",
 } as const;
 
-/** browse / library / subscribed / created / 文件夹都属素材管理。subscribe 是订阅配置；organize 是整理；generate 是 AI 生图；cloud 是云盘；collect 是收藏；settings 独立。 */
+/** browse / library / subscribed / created / collected / 文件夹都属素材管理。subscribe 是订阅配置；organize 是整理；generate 是 AI 生图；cloud 是云盘；collect 是收藏粘贴页；settings 独立。 */
 export function appModule(mode: Mode): AppModule {
   if (mode === "generate") return "generate";
   if (mode === "settings") return "settings";
@@ -91,8 +94,8 @@ function queryOf(state: RouteState): string {
   }
   if (state.tagFilter) q.set("tag", state.tagFilter);
   if (state.mode === "library" && state.colorFilter) q.set("color", state.colorFilter);
-  if (state.mode === "organize") {
-    if (state.organizeDim && state.organizeDim !== "格式") q.set("dim", state.organizeDim);
+  if (state.mode === "organize" && !organizeInboxOf(state)) {
+    if (state.organizeDim) q.set("dim", state.organizeDim);
     if (state.organizeBucket) q.set("bucket", state.organizeBucket);
   }
   const s = q.toString();
@@ -109,6 +112,7 @@ export function toHref(state: RouteState): string {
   if (state.mode === "subscribe") return `${PATHS.subscribe}${queryOf(state)}`;
   if (state.mode === "subscribed") return `${PATHS.subscribed}${queryOf(state)}`;
   if (state.mode === "created") return `${PATHS.created}${queryOf(state)}`;
+  if (state.mode === "collected") return `${PATHS.collected}${queryOf(state)}`;
   if (state.mode === "collect") return `${PATHS.collect}${queryOf(state)}`;
   if (state.mode === "cloud") return `${PATHS.cloud}${queryOf(state)}`;
   if (state.mode === "generate") {
@@ -144,6 +148,7 @@ export function parseAppUrl(pathname: string, search: string): RouteState {
     promptCategoryId: null,
     organizeDim: "格式",
     organizeBucket: null,
+    organizeInbox: true,
   };
 
   const folderMatch = segs.match(/^\/folders\/([^/]+)$/);
@@ -157,12 +162,15 @@ export function parseAppUrl(pathname: string, search: string): RouteState {
   }
 
   if (segs === PATHS.organize) {
+    const dimRaw = q.get("dim");
+    const inbox = !dimRaw;
     return {
       ...base,
       mode: "organize",
       browsePath: null,
-      organizeDim: parseOrganizeDim(q.get("dim")),
-      organizeBucket: q.get("bucket"),
+      organizeDim: parseOrganizeDim(dimRaw),
+      organizeBucket: inbox ? null : q.get("bucket"),
+      organizeInbox: inbox,
     };
   }
   if (segs === PATHS.library) {
@@ -176,6 +184,9 @@ export function parseAppUrl(pathname: string, search: string): RouteState {
   }
   if (segs === PATHS.created) {
     return { ...base, mode: "created", browsePath: null };
+  }
+  if (segs === PATHS.collected) {
+    return { ...base, mode: "collected", browsePath: null };
   }
   if (segs === PATHS.collect) {
     return { ...base, mode: "collect", browsePath: null };
@@ -215,7 +226,16 @@ export function parseAppUrl(pathname: string, search: string): RouteState {
   return { ...base, mode: "browse", browseKind: "volumes" };
 }
 
+/** 未写 organizeInbox 时：没有维度、也没有分桶，就是未分类收件箱。 */
+export function organizeInboxOf(state: Pick<RouteState, "organizeInbox" | "organizeDim" | "organizeBucket">): boolean {
+  if (state.organizeInbox === true) return true;
+  if (state.organizeInbox === false) return false;
+  return !state.organizeDim && !state.organizeBucket;
+}
+
 export function sameRoute(a: RouteState, b: RouteState): boolean {
+  const inboxA = organizeInboxOf(a);
+  const inboxB = organizeInboxOf(b);
   return (
     a.mode === b.mode &&
     a.browseKind === b.browseKind &&
@@ -226,8 +246,10 @@ export function sameRoute(a: RouteState, b: RouteState): boolean {
     (a.mode !== "generate" || (a.generateView || "generate") === (b.generateView || "generate")) &&
     (a.promptCategoryId || "") === (b.promptCategoryId || "") &&
     (a.mode !== "organize" ||
-      ((a.organizeDim || "格式") === (b.organizeDim || "格式") &&
-        (a.organizeBucket || "") === (b.organizeBucket || "")))
+      (inboxA === inboxB &&
+        (inboxA ||
+          ((a.organizeDim || "格式") === (b.organizeDim || "格式") &&
+            (a.organizeBucket || "") === (b.organizeBucket || "")))))
   );
 }
 

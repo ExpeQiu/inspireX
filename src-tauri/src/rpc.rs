@@ -3,10 +3,10 @@
 
 use crate::browse::{
     add_index_root, add_local_index_root, clear_hub_root, copy_into_hub, ensure_readable,
-    ensure_under_kind, hub_status, is_kind_virtual_root, item_from_path,
-    list_browse_for_kind, list_index_roots, list_local_index_roots,
-    list_picker_dir as browse_list_picker_dir, matching_index_root, parse_browse_kind,
-    read_primary_source, remove_index_root, remove_local_index_root, root_for_kind, set_hub_root,
+    ensure_under_kind, hub_status, is_kind_virtual_root, item_from_path, list_browse_for_kind,
+    list_index_roots, list_local_index_roots, list_picker_dir as browse_list_picker_dir,
+    matching_index_root, parse_browse_kind, read_primary_source, remove_index_root,
+    remove_local_index_root, root_for_kind, set_hub_root,
     set_primary_source as write_primary_source, virtual_root_for, ExternalItem, ExternalKind,
     ExternalListing, HubCopyResult, HubStatus, IndexRoot, LocalIndexRoot,
 };
@@ -580,8 +580,21 @@ pub fn organize_library(state: &AppState) -> Result<crate::organize::OrganizeRes
     crate::organize::organize_library(state)
 }
 
-pub fn organize_subjects_ai(state: &AppState) -> Result<crate::organize::OrganizeResult, String> {
-    crate::organize::organize_subjects_ai(state)
+pub fn organize_subjects_ai(
+    state: &AppState,
+    asset_ids: Option<&[String]>,
+    skip: &[String],
+) -> Result<crate::organize::OrganizeResult, String> {
+    crate::organize::organize_subjects_ai(state, asset_ids, skip)
+}
+
+pub fn list_categorized_asset_ids(state: &AppState) -> Result<Vec<String>, String> {
+    let conn = state.open_db().map_err(|e| e.to_string())?;
+    db::categorized_asset_ids(&conn).map_err(|e| e.to_string())
+}
+
+pub fn sync_subject_folders(state: &AppState, skip: &[String]) -> Result<i64, String> {
+    crate::organize::sync_subject_folders(state, skip)
 }
 
 pub fn update_asset_meta(state: &AppState, meta: UpdateAssetMeta) -> Result<(), String> {
@@ -838,7 +851,8 @@ pub fn list_all_linked_media(
             };
             let scope = finder_tags::tag_scope_for(&safe);
             let extra = marked_paths(state, &tag);
-            let Ok(listing) = finder_tags::list_by_finder_tag(&scope, &tag, 4000, 0, &root, &extra) else {
+            let Ok(listing) = finder_tags::list_by_finder_tag(&scope, &tag, 4000, 0, &root, &extra)
+            else {
                 continue;
             };
             for item in listing.media {
@@ -911,7 +925,8 @@ pub fn list_browse_by_tag(
             };
             let scope = finder_tags::tag_scope_for(&safe);
             let extra = marked_paths(state, &tag);
-            let Ok(listing) = finder_tags::list_by_finder_tag(&scope, &tag, 4000, 0, &p, &extra) else {
+            let Ok(listing) = finder_tags::list_by_finder_tag(&scope, &tag, 4000, 0, &p, &extra)
+            else {
                 continue;
             };
             media.extend(listing.media);
@@ -939,8 +954,14 @@ pub fn list_browse_by_tag(
         let scope = ensure_under_kind(&scope, &kind)?;
         let bound = matching_index_root(&kind, &safe).unwrap_or_else(|| safe.clone());
         let extra = marked_paths(state, &tag);
-        let mut listing =
-            finder_tags::list_by_finder_tag(&scope, &tag, media_limit, media_offset, &bound, &extra)?;
+        let mut listing = finder_tags::list_by_finder_tag(
+            &scope,
+            &tag,
+            media_limit,
+            media_offset,
+            &bound,
+            &extra,
+        )?;
         listing.root = virtual_root_for(&kind).to_string();
         return Ok(listing);
     }
@@ -1279,9 +1300,10 @@ pub fn set_ai_settings(
     *state.ai.write() = svc.clone();
     log::info!(
         target: "inspirex",
-        "ai_settings_save path={} text={} image={} video={}",
+        "ai_settings_save path={} text={} vision={} image={} video={}",
         state.ai_config_path.display(),
         crate::aisettings::effective_of(&svc.text.provider, &svc.text.api_key),
+        crate::aisettings::effective_of(&svc.vision.provider, &svc.vision.api_key),
         crate::aisettings::effective_of(&svc.image.provider, &svc.image.api_key),
         crate::aisettings::effective_of(&svc.video.provider, &svc.video.api_key)
     );
@@ -1340,7 +1362,31 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             Ok(Value::Null)
         }
         "organize_library" => json_ok(organize_library(state)?),
-        "organize_subjects_ai" => json_ok(organize_subjects_ai(state)?),
+        "organize_subjects_ai" => {
+            let asset_ids = match args.get("assetIds").or_else(|| args.get("asset_ids")) {
+                Some(value) if !value.is_null() => Some(
+                    serde_json::from_value::<Vec<String>>(value.clone()).map_err(|e| e.to_string())?,
+                ),
+                _ => None,
+            };
+            let skip = match args.get("skip") {
+                Some(value) if !value.is_null() => {
+                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?
+                }
+                _ => Vec::new(),
+            };
+            json_ok(organize_subjects_ai(state, asset_ids.as_deref(), &skip)?)
+        }
+        "list_categorized_asset_ids" => json_ok(list_categorized_asset_ids(state)?),
+        "sync_subject_folders" => {
+            let skip = match args.get("skip") {
+                Some(value) if !value.is_null() => {
+                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?
+                }
+                _ => Vec::new(),
+            };
+            json_ok(sync_subject_folders(state, &skip)?)
+        }
         "import_files" => {
             let a: ImportFilesArgs = parse(&args)?;
             json_ok(import_paths(state, a.paths, a.folder_id)?)
@@ -1408,8 +1454,7 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             Ok(Value::Null)
         }
         "list_classify_folders" => {
-            crate::classify::ensure_buckets(&state.classify_root)?;
-            json_ok(crate::classify::list_folders(&state.classify_root))
+            json_ok(crate::archives::list_folders(&state.archives.read()))
         }
         "get_primary_source" => json_ok(get_primary_source()),
         "set_primary_source" => {
@@ -1423,13 +1468,7 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         "list_browse_dir" => {
             let a: BrowseDirArgs = parse(&args)?;
             let listing = list_browse_dir(
-                a.path,
-                a.limit,
-                a.offset,
-                a.kind,
-                a.person,
-                a.place,
-                a.keyword,
+                a.path, a.limit, a.offset, a.kind, a.person, a.place, a.keyword,
             )?;
             crate::thumb::spawn_warmup(
                 state.thumb_root(),
@@ -1478,6 +1517,11 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         "set_thumb_root" => {
             let a: PathArgs = parse(&args)?;
             json_ok(crate::library::set_thumb_root(state, &a.path)?)
+        }
+        "get_archive_paths" => json_ok(crate::library::archive_paths(state)),
+        "set_archive_paths" => {
+            let a: crate::archives::ArchivePathsPatch = parse(&args)?;
+            json_ok(crate::library::set_archive_paths(state, a)?)
         }
         "get_image_thumb" => {
             let a: ThumbArgs = parse(&args)?;

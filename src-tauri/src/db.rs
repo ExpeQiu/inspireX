@@ -1,4 +1,6 @@
-use crate::models::{Asset, CollectArchive, Folder, GenJob, PromptCategory, PromptPreset, Source, Tag};
+use crate::models::{
+    Asset, CollectArchive, Folder, GenJob, PromptCategory, PromptPreset, Source, Tag,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use thiserror::Error;
@@ -235,16 +237,19 @@ pub fn delete_path_mark(conn: &Connection, source_key: &str, tag_name: &str) -> 
 }
 
 pub fn list_path_mark_keys(conn: &Connection, tag_name: &str) -> DbResult<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT source_key FROM path_marks WHERE tag_name = ?1 ORDER BY source_key",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT source_key FROM path_marks WHERE tag_name = ?1 ORDER BY source_key")?;
     let rows = stmt.query_map(params![tag_name], |row| row.get(0))?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
 
-pub fn list_path_marks_for_key(conn: &Connection, source_key: &str) -> DbResult<Vec<(String, i64)>> {
-    let mut stmt = conn
-        .prepare("SELECT tag_name, color FROM path_marks WHERE source_key = ?1 ORDER BY tag_name")?;
+pub fn list_path_marks_for_key(
+    conn: &Connection,
+    source_key: &str,
+) -> DbResult<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT tag_name, color FROM path_marks WHERE source_key = ?1 ORDER BY tag_name",
+    )?;
     let rows = stmt.query_map(params![source_key], |row| Ok((row.get(0)?, row.get(1)?)))?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
@@ -306,6 +311,18 @@ pub struct FolderItemRow {
     pub item_ref: String,
     #[allow(dead_code)]
     pub added_at: String,
+}
+
+/// 已经放进有效虚拟分类的入库图片。「未识别」不算分类，仍留在整理收件箱。
+pub fn categorized_asset_ids(conn: &Connection) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT fi.item_ref FROM folder_items fi
+         JOIN folders f ON f.id = fi.folder_id
+         WHERE fi.kind = 'asset' AND f.name != '未识别'
+         ORDER BY fi.item_ref",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
 pub fn list_folder_items(conn: &Connection, folder_id: &str) -> DbResult<Vec<FolderItemRow>> {
@@ -653,7 +670,11 @@ pub fn apply_ai_content_tags(conn: &Connection, asset_id: &str, labels: &[String
 }
 
 /// 重跑规则归类时只替换维度标签，保留 AI 打标账本和手工标签。
-pub fn replace_organize_dims(conn: &Connection, asset_id: &str, auto_names: &[String]) -> DbResult<()> {
+pub fn replace_organize_dims(
+    conn: &Connection,
+    asset_id: &str,
+    auto_names: &[String],
+) -> DbResult<()> {
     const DIMS: [&str; 7] = ["主体", "来源", "媒体类型", "格式", "画幅", "形态", "色系"];
     let existing = load_tags_for(conn, asset_id)?;
     let mut next: Vec<String> = existing
@@ -889,9 +910,8 @@ pub fn delete_asset(
 }
 
 pub fn list_asset_stores(conn: &Connection) -> DbResult<Vec<(String, String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, COALESCE(source_kind, 'local'), stored_path FROM assets",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT id, COALESCE(source_kind, 'local'), stored_path FROM assets")?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -909,6 +929,34 @@ pub fn set_stored_path(conn: &Connection, asset_id: &str, stored_path: &str) -> 
         params![asset_id, stored_path, now],
     )?;
     Ok(())
+}
+
+pub fn update_collect_notes(conn: &Connection, source_url: &str, notes: &str) -> DbResult<usize> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut stmt = conn.prepare(
+        "SELECT id, filename, COALESCE(source_url, '') FROM assets WHERE source_kind = 'collect' AND source_url = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![source_url], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, filename, url) in &rows {
+        conn.execute(
+            "UPDATE assets SET notes = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, notes, now],
+        )?;
+        conn.execute("DELETE FROM assets_fts WHERE asset_id = ?1", params![id])?;
+        conn.execute(
+            "INSERT INTO assets_fts (asset_id, filename, notes, source_url, tags) VALUES (?1,?2,?3,?4,'')",
+            params![id, filename, notes, url],
+        )?;
+    }
+    Ok(rows.len())
 }
 
 pub fn update_asset_meta(

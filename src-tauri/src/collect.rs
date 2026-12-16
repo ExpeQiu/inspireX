@@ -49,7 +49,14 @@ pub fn collect_url(state: &AppState, raw_url: &str) -> Result<CollectArchive, St
             error: Some(reason.to_string()),
         }
     } else if let Some(kind) = direct_media_kind(&url) {
-        match save_one(state, &url, &url, &id, &kind) {
+        match save_one(
+            state,
+            &url,
+            &url,
+            &id,
+            &kind,
+            &caption_notes(&url, &url, None),
+        ) {
             Ok(saved) => CollectOutcome {
                 kind,
                 imported: usize::from(saved),
@@ -127,6 +134,14 @@ struct CollectOutcome {
 struct XhsMedia {
     images: Vec<String>,
     videos: Vec<String>,
+    caption: XhsCaption,
+}
+
+#[derive(Default)]
+struct XhsCaption {
+    title: String,
+    tags: Vec<String>,
+    duration_sec: Option<u32>,
 }
 
 /// 从整段分享文案里取第一条 http(s) 链接。纯链接原样返回。
@@ -144,11 +159,23 @@ pub fn extract_pasted_url(text: &str) -> Result<String, String> {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '<' | '>' | '"' | '\'' | '，' | '。' | '！' | '？' | '、' | '）' | '】' | '》' | '」'
+                    '<' | '>'
+                        | '"'
+                        | '\''
+                        | '，'
+                        | '。'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '）'
+                        | '】'
+                        | '》'
+                        | '」'
                 )
         })
         .unwrap_or(rest.len());
-    let url = rest[..end].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '，' | '。'));
+    let url =
+        rest[..end].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '，' | '。'));
     if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() < 12 {
         return Err("这段文字里没有 http 或 https 链接".into());
     }
@@ -198,14 +225,22 @@ fn pull_xhs_share(state: &AppState, url: &str, collect_id: &str) -> Result<Colle
     } else {
         "page"
     };
-    Ok(import_found(
+    let outcome = import_found(
         state,
         url,
         collect_id,
         kind,
         &media.images,
         &media.videos,
-    ))
+        Some(&media.caption),
+    );
+    let notes = caption_notes(url, url, Some(&media.caption));
+    if notes != "收藏" {
+        if let Err(e) = write_collect_notes(state, url, &notes) {
+            log::warn!(target: "inspirex", "collect_notes_fail url={} err={}", url, e);
+        }
+    }
+    Ok(outcome)
 }
 
 fn fetch_share_html(url: &str) -> Result<String, String> {
@@ -223,8 +258,10 @@ fn parse_xhs_note_media(html: &str) -> XhsMedia {
         return XhsMedia {
             images: Vec::new(),
             videos: Vec::new(),
+            caption: XhsCaption::default(),
         };
     };
+    let caption = xhs_caption(&root);
     let note = root.pointer("/noteData/data/noteData");
     let mut images = note
         .and_then(|n| n.get("imageList"))
@@ -239,12 +276,129 @@ fn parse_xhs_note_media(html: &str) -> XhsMedia {
         return XhsMedia {
             images: Vec::new(),
             videos: vec![video],
+            caption,
         };
     }
     XhsMedia {
         images,
         videos: Vec::new(),
+        caption,
     }
+}
+
+fn xhs_caption(root: &serde_json::Value) -> XhsCaption {
+    let note = root.pointer("/noteData/data/noteData");
+    let title_field = note
+        .and_then(|n| n.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let desc = note
+        .and_then(|n| n.get("desc"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let (from_desc, tags) = split_xhs_desc(desc);
+    let title = if title_field.is_empty() {
+        from_desc
+    } else {
+        title_field.to_string()
+    };
+    let raw_secs = note
+        .and_then(|n| n.pointer("/video/media/video/duration"))
+        .and_then(json_u32)
+        .or_else(|| {
+            note.and_then(|n| n.pointer("/video/capa/duration"))
+                .and_then(json_u32)
+        });
+    let duration_sec = raw_secs.map(|n| if n > 1000 { n / 1000 } else { n });
+    XhsCaption {
+        title,
+        tags,
+        duration_sec,
+    }
+}
+
+fn json_u32(v: &serde_json::Value) -> Option<u32> {
+    v.as_u64()
+        .or_else(|| v.as_f64().map(|n| n as u64))
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+/// 小红书正文：`#话题[话题]#` 前是标题，后面是话题。
+fn split_xhs_desc(desc: &str) -> (String, Vec<String>) {
+    let desc = desc.trim();
+    if desc.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let (title, rest) = match desc.find('#') {
+        Some(i) => (desc[..i].trim().to_string(), &desc[i..]),
+        None => (desc.to_string(), ""),
+    };
+    let chars: Vec<char> = rest.chars().collect();
+    let mut tags = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '#' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let start = i;
+        while i < chars.len() && chars[i] != '#' && chars[i] != '[' {
+            i += 1;
+        }
+        let name: String = chars[start..i].iter().collect();
+        let name = name.trim();
+        if !name.is_empty() && !tags.iter().any(|t: &String| t == name) && tags.len() < 6 {
+            tags.push(name.to_string());
+        }
+        if i < chars.len() && chars[i] == '[' {
+            while i < chars.len() && chars[i] != ']' {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+        }
+    }
+    (title, tags)
+}
+
+fn caption_notes(media_url: &str, page_url: &str, caption: Option<&XhsCaption>) -> String {
+    if let Some(c) = caption {
+        let mut lines = Vec::new();
+        if !c.title.is_empty() {
+            lines.push(c.title.clone());
+        }
+        if !c.tags.is_empty() {
+            lines.push(
+                c.tags
+                    .iter()
+                    .map(|t| format!("#{t}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+        if let Some(sec) = c.duration_sec {
+            if sec > 0 {
+                lines.push(format!("时长 {sec}s"));
+            }
+        }
+        if !lines.is_empty() {
+            return lines.join("\n");
+        }
+    }
+    if media_url == page_url {
+        "收藏".to_string()
+    } else {
+        format!("收藏\n{media_url}")
+    }
+}
+
+fn write_collect_notes(state: &AppState, page_url: &str, notes: &str) -> Result<(), String> {
+    let conn = state.open_db().map_err(|e| e.to_string())?;
+    db::update_collect_notes(&conn, page_url, notes).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn extract_initial_state(html: &str) -> Option<serde_json::Value> {
@@ -312,13 +466,16 @@ fn xhs_image_urls(list: &serde_json::Value) -> Vec<String> {
             .get("url")
             .and_then(|v| v.as_str())
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-        let nested = img.get("infoList").and_then(|v| v.as_array()).and_then(|infos| {
-            infos.iter().find_map(|item| {
-                item.get("url")
-                    .and_then(|u| u.as_str())
-                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-            })
-        });
+        let nested = img
+            .get("infoList")
+            .and_then(|v| v.as_array())
+            .and_then(|infos| {
+                infos.iter().find_map(|item| {
+                    item.get("url")
+                        .and_then(|u| u.as_str())
+                        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                })
+            });
         let Some(url) = direct.or(nested) else {
             continue;
         };
@@ -358,7 +515,15 @@ fn pull_unknown(state: &AppState, url: &str, collect_id: &str) -> Result<Collect
         .map_err(|e| format!("打开链接失败: {e}"))?;
     let ctype = resp.content_type().to_ascii_lowercase();
     if ctype.starts_with("video/") {
-        return Ok(save_response(state, resp, url, url, collect_id, "video", MAX_VIDEO_BYTES));
+        return Ok(save_response(
+            state,
+            resp,
+            url,
+            url,
+            collect_id,
+            "video",
+            MAX_VIDEO_BYTES,
+        ));
     }
     if ctype.starts_with("image/") {
         return Ok(save_response(
@@ -420,7 +585,8 @@ fn save_response(
             error: Some(e),
         };
     }
-    let saved = import_local_file(state, &tmp, media_url, page_url, collect_id);
+    let notes = caption_notes(media_url, page_url, None);
+    let saved = import_local_file(state, &tmp, page_url, collect_id, &notes);
     let _ = std::fs::remove_file(&tmp);
     match saved {
         Ok(true) => CollectOutcome {
@@ -458,7 +624,7 @@ fn import_page(state: &AppState, page_url: &str, html: &str, collect_id: &str) -
             error: Some("页面中没有可入库的公开图片或视频".into()),
         };
     }
-    import_found(state, page_url, collect_id, "page", &images, &videos)
+    import_found(state, page_url, collect_id, "page", &images, &videos, None)
 }
 
 fn import_found(
@@ -468,19 +634,22 @@ fn import_found(
     kind: &str,
     images: &[String],
     videos: &[String],
+    caption: Option<&XhsCaption>,
 ) -> CollectOutcome {
     let mut imported = 0usize;
     let mut skipped = 0usize;
     let mut errors = Vec::new();
     for image_url in images {
-        match save_one(state, image_url, page_url, collect_id, "image") {
+        let notes = caption_notes(image_url, page_url, caption);
+        match save_one(state, image_url, page_url, collect_id, "image", &notes) {
             Ok(true) => imported += 1,
             Ok(false) => skipped += 1,
             Err(e) => errors.push(format!("{image_url}: {e}")),
         }
     }
     for video_url in videos {
-        match save_one(state, video_url, page_url, collect_id, "video") {
+        let notes = caption_notes(video_url, page_url, caption);
+        match save_one(state, video_url, page_url, collect_id, "video", &notes) {
             Ok(true) => imported += 1,
             Ok(false) => skipped += 1,
             Err(e) => errors.push(format!("{video_url}: {e}")),
@@ -512,6 +681,7 @@ fn save_one(
     page_url: &str,
     collect_id: &str,
     kind: &str,
+    notes: &str,
 ) -> Result<bool, String> {
     if kind == "video" {
         state.ensure_dirs().map_err(|e| e.to_string())?;
@@ -521,19 +691,14 @@ fn save_one(
             .join("inbox")
             .join(format!("{}.{ext}", Uuid::new_v4()));
         download_limited(media_url, &tmp, MAX_VIDEO_BYTES, "video")?;
-        let saved = import_local_file(state, &tmp, media_url, page_url, collect_id);
+        let saved = import_local_file(state, &tmp, page_url, collect_id, notes);
         let _ = std::fs::remove_file(&tmp);
         return saved;
     }
-    let notes = if media_url == page_url {
-        "收藏".to_string()
-    } else {
-        format!("收藏\n{media_url}")
-    };
     let opts = ImportOpts {
         folder_id: None,
         source_url: Some(page_url.to_string()),
-        notes: Some(notes),
+        notes: Some(notes.to_string()),
         source_kind: "collect".into(),
         source_ref: Some(collect_id.to_string()),
     };
@@ -547,19 +712,14 @@ fn save_one(
 fn import_local_file(
     state: &AppState,
     path: &Path,
-    media_url: &str,
     page_url: &str,
     collect_id: &str,
+    notes: &str,
 ) -> Result<bool, String> {
-    let notes = if media_url == page_url {
-        "收藏".to_string()
-    } else {
-        format!("收藏\n{media_url}")
-    };
     let opts = ImportOpts {
         folder_id: None,
         source_url: Some(page_url.to_string()),
-        notes: Some(notes),
+        notes: Some(notes.to_string()),
         source_kind: "collect".into(),
         source_ref: Some(collect_id.to_string()),
     };
@@ -721,7 +881,12 @@ fn read_text_capped(resp: ureq::Response, max_bytes: u64) -> Result<String, Stri
 }
 
 fn ext_from_ctype(ctype: &str) -> Option<String> {
-    let mime = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let mime = ctype
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     match mime.as_str() {
         "image/jpeg" | "image/jpg" => Some("jpg".into()),
         "image/png" => Some("png".into()),
@@ -760,7 +925,9 @@ mod tests {
         assert!(urls.iter().any(|u| u.ends_with("/clip.mp4")), "{urls:?}");
         assert!(urls.iter().any(|u| u.ends_with("/talk.webm")), "{urls:?}");
         assert!(urls.iter().any(|u| u.ends_with("/nested.mp4")), "{urls:?}");
-        assert!(!urls.iter().any(|u| u.contains("hero") || u.ends_with(".jpg")));
+        assert!(!urls
+            .iter()
+            .any(|u| u.contains("hero") || u.ends_with(".jpg")));
     }
 
     #[test]
@@ -790,26 +957,16 @@ mod tests {
                 let path = request.url().split('?').next().unwrap_or("/").to_string();
                 if path.contains("photo.png") {
                     let cursor = Cursor::new(png_bytes.clone());
-                    let mut resp = Response::new(
-                        StatusCode(200),
-                        vec![],
-                        cursor,
-                        Some(png_bytes.len()),
-                        None,
-                    );
+                    let mut resp =
+                        Response::new(StatusCode(200), vec![], cursor, Some(png_bytes.len()), None);
                     let _ = resp.add_header(
                         Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap(),
                     );
                     let _ = request.respond(resp);
                 } else if path.contains("robots.txt") {
                     let cursor = Cursor::new(robots.clone());
-                    let resp = Response::new(
-                        StatusCode(200),
-                        vec![],
-                        cursor,
-                        Some(robots.len()),
-                        None,
-                    );
+                    let resp =
+                        Response::new(StatusCode(200), vec![], cursor, Some(robots.len()), None);
                     let _ = request.respond(resp);
                 } else {
                     let cursor = Cursor::new(page_bytes.clone());
@@ -899,7 +1056,28 @@ mod tests {
         let assets = db::list_assets_ex(&conn, None, Some("collect"), None, 10).unwrap();
         assert_eq!(assets.len(), 1);
         assert_eq!(assets[0].source_url.as_deref(), Some(url.as_str()));
-        assert!(assets[0].mime.as_deref().unwrap_or("").starts_with("video/"));
+        assert!(assets[0]
+            .mime
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("video/"));
+    }
+
+    #[test]
+    fn split_xhs_desc_keeps_title_and_topics() {
+        let (title, tags) = split_xhs_desc(
+            "第40集小学生必须学会的9个笔顺规律基础笔顺规律，大家一起学起来吧!#正确握笔姿势[话题]##硬笔书法[话题]##练字[话题]#",
+        );
+        assert!(title.starts_with("第40集"), "{title}");
+        assert!(title.ends_with('!'), "{title}");
+        assert_eq!(
+            tags,
+            vec![
+                "正确握笔姿势".to_string(),
+                "硬笔书法".to_string(),
+                "练字".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -920,7 +1098,10 @@ mod tests {
         let html = r#"<html><script>window.__INITIAL_STATE__={"noteData":{"data":{"noteData":{"type":"video","imageList":[{"url":"https://cdn.example/cover.jpg"}],"video":{"media":{"stream":{"h265":[{"masterUrl":"https://cdn.example/h265.mp4"}],"h264":[{"masterUrl":"https://cdn.example/h264.mp4"}]}}}}}}};</script></html>"#;
         let media = parse_xhs_note_media(html);
         assert!(media.images.is_empty(), "{:?}", media.images);
-        assert_eq!(media.videos, vec!["https://cdn.example/h264.mp4".to_string()]);
+        assert_eq!(
+            media.videos,
+            vec!["https://cdn.example/h264.mp4".to_string()]
+        );
     }
 
     #[test]
@@ -955,13 +1136,8 @@ mod tests {
         std::thread::spawn(move || {
             for request in server.incoming_requests() {
                 let cursor = Cursor::new(png_bytes.clone());
-                let mut resp = Response::new(
-                    StatusCode(200),
-                    vec![],
-                    cursor,
-                    Some(png_bytes.len()),
-                    None,
-                );
+                let mut resp =
+                    Response::new(StatusCode(200), vec![], cursor, Some(png_bytes.len()), None);
                 let _ = resp.add_header(
                     Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap(),
                 );
@@ -992,7 +1168,11 @@ mod tests {
         let conn = state.open_db().unwrap();
         let assets = db::list_assets_ex(&conn, None, Some("collect"), None, 10).unwrap();
         assert_eq!(assets.len(), 1, "{assets:?}");
-        assert!(assets[0].mime.as_deref().unwrap_or("").starts_with("video/"));
+        assert!(assets[0]
+            .mime
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("video/"));
         assert_eq!(assets[0].source_url.as_deref(), Some(row.url.as_str()));
         assert!(assets[0].file_size.unwrap_or(0) > 100_000, "{assets:?}");
     }

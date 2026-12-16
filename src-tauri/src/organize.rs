@@ -3,7 +3,7 @@
 
 use crate::db;
 use crate::library::AppState;
-use crate::models::Asset;
+use crate::models::{Asset, Folder};
 use crate::pipeline::{cosine_similarity, parse_hex_color, MOCK_MODEL};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -25,14 +25,27 @@ const SUBJECTS: &[(&str, &str, &[&str])] = &[
     (
         "人",
         "a photo of a person",
-        &["人像", "自拍", "人物", "人脸", "person", "people", "portrait", "selfie", "face"],
+        &[
+            "人像", "自拍", "人物", "人脸", "person", "people", "portrait", "selfie", "face",
+        ],
     ),
     (
         "汽车",
         "a photo of a car",
         &[
-            "汽车", "跑车", "跑車", "概念车", "车辆", "轿车", "赛车", "法拉利", "car", "cars",
-            "vehicle", "automobile", "f1",
+            "汽车",
+            "跑车",
+            "跑車",
+            "概念车",
+            "车辆",
+            "轿车",
+            "赛车",
+            "法拉利",
+            "car",
+            "cars",
+            "vehicle",
+            "automobile",
+            "f1",
         ],
     ),
     (
@@ -50,11 +63,7 @@ const SUBJECTS: &[(&str, &str, &[&str])] = &[
         "a photo of a landscape",
         &["风景", "山水", "landscape", "scenery"],
     ),
-    (
-        "食物",
-        "a photo of food",
-        &["食物", "美食", "food", "meal"],
-    ),
+    ("食物", "a photo of food", &["食物", "美食", "food", "meal"]),
     (
         "植物",
         "a photo of a plant",
@@ -111,6 +120,9 @@ pub struct OrganizeResult {
     pub buckets: Vec<OrganizeBucket>,
     /// 关键词和 CLIP 都无法判断时，实际看图的张数。
     pub ai_used: i64,
+    /// AI 打标后写成的虚拟分类名。规则归类为空。
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
 /// 返回 (维度, 标签)。主体先按文件名/笔记；画面识别在 `organize_library` 里补。
@@ -127,10 +139,7 @@ pub fn classify(
     let mut out = vec![
         (DIM_SUBJECT, subject_from_text(filename, notes)),
         (DIM_SOURCE, source_label(source_kind)),
-        (
-            DIM_MEDIA,
-            media_type_label(filename, format, width, height),
-        ),
+        (DIM_MEDIA, media_type_label(filename, format, width, height)),
         (DIM_FORMAT, format),
     ];
     if let (Some(w), Some(h)) = (width, height) {
@@ -217,24 +226,137 @@ pub fn organize_library(state: &AppState) -> Result<OrganizeResult, String> {
         tagged: scanned,
         buckets,
         ai_used: via_ai,
+        categories: Vec::new(),
     })
+}
+
+fn subject_bucket_label(tag: &str) -> Option<&str> {
+    let rest = tag
+        .strip_prefix(TAG_PREFIX)?
+        .strip_prefix(DIM_SUBJECT)?
+        .strip_prefix('/')?;
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest)
+    }
+}
+
+/// 把「整理/主体/…」记成同名虚拟分类，并放入对应入库图片。不复制原文件。
+/// `skip` 中的名称不再自动新建（用户从分类里删掉过）。
+pub fn sync_subject_folders(state: &AppState, skip: &[String]) -> Result<i64, String> {
+    let conn = state.open_db().map_err(|e| e.to_string())?;
+    let assets = db::list_assets(&conn, None, 8000).map_err(|e| e.to_string())?;
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for asset in assets {
+        let Some(label) = asset.tags.iter().find_map(|tag| subject_bucket_label(tag)) else {
+            continue;
+        };
+        if skip.iter().any(|name| name == label) {
+            continue;
+        }
+        groups.entry(label.to_string()).or_default().push(asset.id);
+    }
+    let label_count = groups.len();
+    let mut folders = db::list_folders(&conn).map_err(|e| e.to_string())?;
+    let mut linked = 0i64;
+    for (label, ids) in groups {
+        let folder_id = ensure_root_folder(&conn, &mut folders, &label)?;
+        let items: Vec<(String, String)> = ids
+            .into_iter()
+            .map(|id| ("asset".to_string(), id))
+            .collect();
+        linked +=
+            db::add_folder_items(&conn, &folder_id, &items).map_err(|e| e.to_string())? as i64;
+    }
+    log::info!(
+        target: "inspirex",
+        "subject_folders_sync labels={} linked={}",
+        label_count,
+        linked
+    );
+    Ok(linked)
 }
 
 const AI_SUBJECT_CAP: i64 = 40;
 
-/// 看图识别主体内容，写成图片标签。不改规则归类，不移动原文件。
-pub fn organize_subjects_ai(state: &AppState) -> Result<OrganizeResult, String> {
+fn ensure_root_folder(
+    conn: &rusqlite::Connection,
+    folders: &mut Vec<Folder>,
+    label: &str,
+) -> Result<String, String> {
+    if let Some(existing) = folders
+        .iter()
+        .find(|folder| folder.parent_id.is_none() && folder.name == label)
+    {
+        return Ok(existing.id.clone());
+    }
+    let folder = Folder {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: label.to_string(),
+        parent_id: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        item_count: 0,
+    };
+    db::insert_folder(conn, &folder).map_err(|e| e.to_string())?;
+    let id = folder.id.clone();
+    folders.push(folder);
+    Ok(id)
+}
+
+/// 把内容标签写成同名虚拟分类，并放入对应图片。`skip` 中的名称不再自动新建。
+fn link_label_folders(
+    conn: &rusqlite::Connection,
+    groups: BTreeMap<String, Vec<String>>,
+    skip: &[String],
+) -> Result<Vec<String>, String> {
+    let mut folders = db::list_folders(conn).map_err(|e| e.to_string())?;
+    let mut names = Vec::new();
+    for (label, ids) in groups {
+        let label = label.trim();
+        if label.is_empty() || skip.iter().any(|name| name == label) {
+            continue;
+        }
+        let folder_id = ensure_root_folder(conn, &mut folders, label)?;
+        let items: Vec<(String, String)> = ids
+            .into_iter()
+            .map(|id| ("asset".to_string(), id))
+            .collect();
+        db::add_folder_items(conn, &folder_id, &items).map_err(|e| e.to_string())?;
+        names.push(label.to_string());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// 看图识别主体内容，写成图片标签，并记成同名虚拟分类。
+/// `asset_ids` 为 `Some` 时只处理勾选的图片；空列表直接拒绝。不改规则归类，不移动原文件。
+pub fn organize_subjects_ai(
+    state: &AppState,
+    asset_ids: Option<&[String]>,
+    skip_folders: &[String],
+) -> Result<OrganizeResult, String> {
+    if let Some(ids) = asset_ids {
+        if ids.is_empty() {
+            return Err("请先勾选要打标的图片。".into());
+        }
+    }
     let run_id = uuid::Uuid::new_v4().to_string();
-    let ep = state.ai_text();
+    let ep = state.ai_vision();
     let provider = crate::aisettings::effective_of(&ep.provider, &ep.api_key);
     if provider == "mock" {
-        return Err("文本模型未配置或没有 Key。请先在设置里配置文本服务，再做 AI 打标。".into());
+        return Err("图片识别模型未配置或没有 Key。请先在设置的模型配置里绑定图片识别，再做 AI 打标。".into());
     }
     let conn = state.open_db().map_err(|e| e.to_string())?;
     let assets = db::list_assets(&conn, None, 8000).map_err(|e| e.to_string())?;
     let images: Vec<_> = assets
         .iter()
         .filter(|asset| {
+            if let Some(ids) = asset_ids {
+                if !ids.iter().any(|id| id == &asset.id) {
+                    return false;
+                }
+            }
             let format = format_label(&asset.filename, asset.mime.as_deref());
             format != "视频"
         })
@@ -250,6 +372,7 @@ pub fn organize_subjects_ai(state: &AppState) -> Result<OrganizeResult, String> 
     let mut ai_used = 0i64;
     let mut recognized = 0i64;
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for asset in images {
         if ai_used >= AI_SUBJECT_CAP {
             break;
@@ -264,6 +387,10 @@ pub fn organize_subjects_ai(state: &AppState) -> Result<OrganizeResult, String> 
                 }
                 for label in &labels {
                     *counts.entry(label.clone()).or_insert(0) += 1;
+                    groups
+                        .entry(label.clone())
+                        .or_default()
+                        .push(asset.id.clone());
                 }
                 log::info!(
                     target: "inspirex",
@@ -283,6 +410,7 @@ pub fn organize_subjects_ai(state: &AppState) -> Result<OrganizeResult, String> 
             ),
         }
     }
+    let categories = link_label_folders(&conn, groups, skip_folders)?;
     let buckets = counts
         .into_iter()
         .map(|(label, count)| OrganizeBucket {
@@ -293,11 +421,12 @@ pub fn organize_subjects_ai(state: &AppState) -> Result<OrganizeResult, String> 
         .collect();
     log::info!(
         target: "inspirex",
-        "ai_tag_done run_id={} scanned={} recognized={} ai_used={}",
+        "ai_tag_done run_id={} scanned={} recognized={} ai_used={} categories={}",
         run_id,
         scanned,
         recognized,
-        ai_used
+        ai_used,
+        categories.join(",")
     );
     if ai_used == 0 {
         return Err("没有看成图。请确认素材是图片，且文本模型可以看图。".into());
@@ -308,6 +437,7 @@ pub fn organize_subjects_ai(state: &AppState) -> Result<OrganizeResult, String> 
         tagged: recognized,
         buckets,
         ai_used,
+        categories,
     })
 }
 
@@ -486,7 +616,12 @@ fn media_type_label(
     {
         return "录屏";
     }
-    if video && name_has_any(&name, &["慢动作", "slowmo", "slo-mo", "slomo", "slow-motion"]) {
+    if video
+        && name_has_any(
+            &name,
+            &["慢动作", "slowmo", "slo-mo", "slomo", "slow-motion"],
+        )
+    {
         return "慢动作";
     }
     if video {
@@ -500,7 +635,14 @@ fn media_type_label(
     }
     if name_has_any(
         &name,
-        &["screenshot", "screen shot", "screen-shot", "截屏", "截图", "snip"],
+        &[
+            "screenshot",
+            "screen shot",
+            "screen-shot",
+            "截屏",
+            "截图",
+            "snip",
+        ],
     ) || (matches!(format, "PNG" | "WebP") && is_screen_px(width, height))
     {
         return "截屏";
@@ -537,10 +679,7 @@ fn format_label(filename: &str, mime: Option<&str>) -> &'static str {
     let mime = mime.unwrap_or("").to_ascii_lowercase();
     let ext = ext_of(filename);
     if mime.starts_with("video/")
-        || matches!(
-            ext.as_str(),
-            "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi"
-        )
+        || matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi")
     {
         return "视频";
     }
@@ -612,7 +751,14 @@ fn form_label(
     let name = filename.to_lowercase();
     if name_has_any(
         &name,
-        &["screenshot", "screen shot", "screen-shot", "截屏", "截图", "snip"],
+        &[
+            "screenshot",
+            "screen shot",
+            "screen-shot",
+            "截屏",
+            "截图",
+            "snip",
+        ],
     ) {
         return "截图";
     }
@@ -776,7 +922,13 @@ mod tests {
 
     #[test]
     fn screenshot_name_and_square_icon() {
-        let shot = labels("Screenshot 2024.png", Some("image/png"), Some(800), Some(600), None);
+        let shot = labels(
+            "Screenshot 2024.png",
+            Some("image/png"),
+            Some(800),
+            Some(600),
+            None,
+        );
         assert!(shot.iter().any(|t| t == "形态/截图"));
         let icon = labels("app.png", Some("image/png"), Some(128), Some(128), None);
         assert!(icon.iter().any(|t| t == "形态/图标"));
@@ -785,13 +937,25 @@ mod tests {
 
     #[test]
     fn gif_svg_portrait_and_neutral() {
-        let gif = labels("loop.gif", Some("image/gif"), Some(400), Some(400), Some("#888888"));
+        let gif = labels(
+            "loop.gif",
+            Some("image/gif"),
+            Some(400),
+            Some(400),
+            Some("#888888"),
+        );
         assert!(gif.iter().any(|t| t == "格式/GIF"));
         assert!(gif.iter().any(|t| t == "形态/动图"));
         assert!(gif.iter().any(|t| t == "色系/中性"));
         let svg = labels("mark.svg", Some("image/svg+xml"), None, None, None);
         assert!(svg.iter().any(|t| t == "形态/矢量"));
-        let tall = labels("poster.heic", Some("image/heic"), Some(1080), Some(1920), Some("#2244AA"));
+        let tall = labels(
+            "poster.heic",
+            Some("image/heic"),
+            Some(1080),
+            Some(1920),
+            Some("#2244AA"),
+        );
         assert!(tall.iter().any(|t| t == "画幅/竖图"));
         assert!(tall.iter().any(|t| t == "形态/照片"));
         assert!(tall.iter().any(|t| t == "色系/冷色"));
@@ -799,7 +963,13 @@ mod tests {
 
     #[test]
     fn png_screen_pixels_are_screenshot_not_icon() {
-        let got = labels("frame.png", Some("image/png"), Some(1920), Some(1080), Some("#3CB44B"));
+        let got = labels(
+            "frame.png",
+            Some("image/png"),
+            Some(1920),
+            Some(1080),
+            Some("#3CB44B"),
+        );
         assert!(got.iter().any(|t| t == "形态/截图"));
         assert!(got.iter().any(|t| t == "色系/绿色"));
     }
@@ -910,10 +1080,123 @@ mod tests {
     }
 
     #[test]
+    fn subject_labels_land_in_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        let conn = state.open_db().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let car = Folder {
+            id: "f-car".into(),
+            name: "汽车".into(),
+            parent_id: None,
+            created_at: now.clone(),
+            item_count: 0,
+        };
+        db::insert_folder(&conn, &car).unwrap();
+        for (id, name, tag) in [
+            ("a1", "car-a.jpg", "整理/主体/汽车"),
+            ("a2", "car-b.jpg", "整理/主体/汽车"),
+            ("a3", "unknown.jpg", "整理/主体/未识别"),
+        ] {
+            db::insert_asset(
+                &conn,
+                id,
+                name,
+                None,
+                &format!("files/{id}.jpg"),
+                Some("image/jpeg"),
+                Some(10),
+                &format!("hash-{id}"),
+                None,
+                None,
+                None,
+                "local",
+                None,
+                &now,
+            )
+            .unwrap();
+            db::set_asset_tags(&conn, id, &[tag.into()]).unwrap();
+        }
+        drop(conn);
+
+        let linked = sync_subject_folders(&state, &[]).unwrap();
+        assert_eq!(linked, 3);
+        let folders = db::list_folders(&state.open_db().unwrap()).unwrap();
+        let car = folders.iter().find(|f| f.name == "汽车").unwrap();
+        let unknown = folders.iter().find(|f| f.name == "未识别").unwrap();
+        assert_eq!(car.item_count, 2);
+        assert_eq!(unknown.item_count, 1);
+        let categorized = db::categorized_asset_ids(&state.open_db().unwrap()).unwrap();
+        assert!(categorized.iter().any(|id| id == "a1"));
+        assert!(!categorized.iter().any(|id| id == "a3"));
+        assert_eq!(sync_subject_folders(&state, &[]).unwrap(), 0);
+
+        db::delete_folder(&state.open_db().unwrap(), &unknown.id).unwrap();
+        assert_eq!(sync_subject_folders(&state, &["未识别".into()]).unwrap(), 0);
+        let names: Vec<_> = db::list_folders(&state.open_db().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert!(!names.iter().any(|name| name == "未识别"));
+        assert!(names.iter().any(|name| name == "汽车"));
+    }
+
+    #[test]
     fn organize_subjects_ai_needs_text_model() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_test(dir.path().join("Library"));
-        let err = organize_subjects_ai(&state).unwrap_err();
-        assert!(err.contains("文本模型"), "{err}");
+        let err = organize_subjects_ai(&state, None, &[]).unwrap_err();
+        assert!(err.contains("图片识别"), "{err}");
+    }
+
+    #[test]
+    fn organize_subjects_ai_rejects_empty_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        let err = organize_subjects_ai(&state, Some(&[]), &[]).unwrap_err();
+        assert!(err.contains("勾选"), "{err}");
+    }
+
+    #[test]
+    fn content_labels_become_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        let conn = state.open_db().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db::insert_asset(
+            &conn,
+            "a1",
+            "car.jpg",
+            None,
+            "files/a1.jpg",
+            Some("image/jpeg"),
+            Some(10),
+            "hash-a1",
+            None,
+            None,
+            None,
+            "local",
+            None,
+            &now,
+        )
+        .unwrap();
+        db::apply_ai_content_tags(&conn, "a1", &["跑车".into(), "汽车".into()]).unwrap();
+        let mut groups = BTreeMap::new();
+        groups.insert("跑车".into(), vec!["a1".into()]);
+        groups.insert("汽车".into(), vec!["a1".into()]);
+        groups.insert("隐藏".into(), vec!["a1".into()]);
+        let names = link_label_folders(&conn, groups, &["隐藏".into()]).unwrap();
+        assert_eq!(names, vec!["汽车".to_string(), "跑车".to_string()]);
+        let members = db::categorized_asset_ids(&conn).unwrap();
+        assert_eq!(members, vec!["a1".to_string()]);
+        let again = link_label_folders(
+            &conn,
+            BTreeMap::from([("跑车".into(), vec!["a1".into()])]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(again, vec!["跑车".to_string()]);
+        assert_eq!(db::list_folders(&conn).unwrap().len(), 2);
     }
 }

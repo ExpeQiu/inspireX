@@ -29,6 +29,9 @@ pub struct CloudArchiveResult {
 }
 
 pub fn cloud_root() -> PathBuf {
+    if let Some(saved) = crate::archives::saved_cloud() {
+        return saved;
+    }
     std::env::var("INSPIREX_CLOUD_ROOT")
         .ok()
         .map(|s| s.trim().to_string())
@@ -144,7 +147,8 @@ fn place_clone(root: &Path, src: &Path, name: &str) -> Result<Place, String> {
     } else {
         direct
     };
-    std::fs::copy(src, &dest).map_err(|e| format!("{} → {}: {e}", src.display(), dest.display()))?;
+    std::fs::copy(src, &dest)
+        .map_err(|e| format!("{} → {}: {e}", src.display(), dest.display()))?;
     Ok(Place::Copied(dest))
 }
 
@@ -226,7 +230,11 @@ fn unique_dest(dir: &Path, name: &str) -> PathBuf {
             return candidate;
         }
     }
-    dir.join(format!("{stem}-{}.{}", Uuid::new_v4().simple(), ext.trim_start_matches('.')))
+    dir.join(format!(
+        "{stem}-{}.{}",
+        Uuid::new_v4().simple(),
+        ext.trim_start_matches('.')
+    ))
 }
 
 #[cfg(test)]
@@ -236,10 +244,7 @@ mod tests {
 
     #[test]
     fn default_root_is_baiduyunpan() {
-        assert_eq!(
-            DEFAULT_CLOUD_ROOT,
-            "/Users/expeqiu/InspireX/baiduyunpan"
-        );
+        assert_eq!(DEFAULT_CLOUD_ROOT, "/Users/expeqiu/InspireX/baiduyunpan");
     }
 
     #[test]

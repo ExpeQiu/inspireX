@@ -643,7 +643,10 @@ mod tests {
         std::env::set_var("IMAGE_GEN_MODEL", "");
         let with_key = AppState::from_env();
         assert_eq!(effective_provider(&with_key), "minimax");
-        assert_eq!(default_model(&with_key.ai_image().model, "minimax"), "image-01");
+        assert_eq!(
+            default_model(&with_key.ai_image().model, "minimax"),
+            "image-01"
+        );
         assert_eq!(default_model("MiniMax-M3", "minimax"), "image-01");
 
         std::env::remove_var("IMAGE_GEN_API_KEY");

@@ -1,4 +1,4 @@
-//! AI 服务配置：文本 / 图片 / 视频。界面可改，落盘 JSON；无文件时回退环境变量。
+//! AI 服务配置：文字对话 / 图片生成 / 图片识别 / 视频。界面可改，落盘 JSON；无文件时回退环境变量。
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,12 @@ pub struct AiEndpoint {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+}
+
+impl Default for AiEndpoint {
+    fn default() -> Self {
+        Self::mock()
+    }
 }
 
 impl AiEndpoint {
@@ -32,6 +38,9 @@ pub struct AiServices {
     pub text: AiEndpoint,
     pub image: AiEndpoint,
     pub video: AiEndpoint,
+    /// 旧配置没有该字段时，读取后继承文字对话，避免图片识别突然变 mock。
+    #[serde(default)]
+    pub vision: AiEndpoint,
 }
 
 impl AiServices {
@@ -41,6 +50,7 @@ impl AiServices {
             text: AiEndpoint::mock(),
             image: AiEndpoint::mock(),
             video: AiEndpoint::mock(),
+            vision: AiEndpoint::mock(),
         }
     }
 }
@@ -60,6 +70,7 @@ pub struct AiEndpointView {
 pub struct AiServicesView {
     pub text: AiEndpointView,
     pub image: AiEndpointView,
+    pub vision: AiEndpointView,
     pub video: AiEndpointView,
     pub config_path: String,
 }
@@ -78,6 +89,7 @@ pub struct AiEndpointPatch {
 pub struct AiServicesPatch {
     pub text: Option<AiEndpointPatch>,
     pub image: Option<AiEndpointPatch>,
+    pub vision: Option<AiEndpointPatch>,
     pub video: Option<AiEndpointPatch>,
 }
 
@@ -107,6 +119,7 @@ pub fn view_of(services: &AiServices, config_path: &Path) -> AiServicesView {
     AiServicesView {
         text: view_endpoint(&services.text),
         image: view_endpoint(&services.image),
+        vision: view_endpoint(&services.vision),
         video: view_endpoint(&services.video),
         config_path: config_path.display().to_string(),
     }
@@ -118,6 +131,9 @@ pub fn apply_patch(cur: &mut AiServices, patch: AiServicesPatch) {
     }
     if let Some(p) = patch.image {
         apply_endpoint(&mut cur.image, p, "image");
+    }
+    if let Some(p) = patch.vision {
+        apply_endpoint(&mut cur.vision, p, "vision");
     }
     if let Some(p) = patch.video {
         apply_endpoint(&mut cur.video, p, "video");
@@ -131,6 +147,7 @@ pub fn save(path: &Path, services: &AiServices) -> Result<(), String> {
     let stored = AiServices {
         text: redact_for_store(&services.text),
         image: redact_for_store(&services.image),
+        vision: redact_for_store(&services.vision),
         video: redact_for_store(&services.video),
     };
     let json = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
@@ -212,7 +229,7 @@ fn fill_kind_defaults(ep: &mut AiEndpoint, kind: &str) {
     if ep.model.trim().is_empty() {
         ep.model = match kind {
             "image" => "image-01".into(),
-            "text" => "MiniMax-M3".into(),
+            "text" | "vision" => "MiniMax-M3".into(),
             "video" => "MiniMax-Hailuo-02".into(),
             _ => String::new(),
         };
@@ -223,6 +240,7 @@ fn overlay(base: AiServices, file: AiServices) -> AiServices {
     AiServices {
         text: overlay_endpoint(base.text, file.text, "text"),
         image: overlay_endpoint(base.image, file.image, "image"),
+        vision: overlay_endpoint(base.vision, file.vision, "vision"),
         video: overlay_endpoint(base.video, file.video, "video"),
     }
 }
@@ -251,7 +269,12 @@ fn read_file(path: &Path) -> Option<AiServices> {
     if t.is_empty() {
         return None;
     }
-    serde_json::from_str::<AiServices>(t).ok()
+    let value: serde_json::Value = serde_json::from_str(t).ok()?;
+    let mut svc: AiServices = serde_json::from_value(value.clone()).ok()?;
+    if value.get("vision").is_none() {
+        svc.vision = svc.text.clone();
+    }
+    Some(svc)
 }
 
 fn from_env_services() -> AiServices {
@@ -264,7 +287,11 @@ fn from_env_services() -> AiServices {
             "MINIMAX_BASE_URL",
         ]),
         api_key: env_first(&["TEXT_GEN_API_KEY", "IMAGE_GEN_API_KEY"]),
-        model: env_first(&["TEXT_GEN_MODEL", "MINIMAX_TEXT_MODEL", "IMAGE_CAPTION_MODEL"]),
+        model: env_first(&[
+            "TEXT_GEN_MODEL",
+            "MINIMAX_TEXT_MODEL",
+            "IMAGE_CAPTION_MODEL",
+        ]),
     };
     if text.api_key.is_empty() {
         text.api_key = shared_key.clone();
@@ -300,7 +327,19 @@ fn from_env_services() -> AiServices {
     video.provider = normalize_provider(&video.provider);
     fill_kind_defaults(&mut video, "video");
 
-    AiServices { text, image, video }
+    let mut vision = text.clone();
+    let caption = env_first(&["IMAGE_CAPTION_MODEL"]);
+    if !caption.is_empty() {
+        vision.model = caption;
+    }
+    fill_kind_defaults(&mut vision, "vision");
+
+    AiServices {
+        text,
+        image,
+        vision,
+        video,
+    }
 }
 
 fn normalize_provider(p: &str) -> String {
@@ -387,7 +426,29 @@ mod tests {
         assert_eq!(loaded.text.model, "MiniMax-M3");
         assert_eq!(loaded.image.provider, "minimax");
         assert_eq!(loaded.image.model, "image-01");
-        assert_eq!(effective_of(&loaded.text.provider, &loaded.text.api_key), "mock");
-        assert_eq!(effective_of(&loaded.image.provider, &loaded.image.api_key), "mock");
+        assert_eq!(
+            effective_of(&loaded.text.provider, &loaded.text.api_key),
+            "mock"
+        );
+        assert_eq!(
+            effective_of(&loaded.image.provider, &loaded.image.api_key),
+            "mock"
+        );
+        assert_eq!(loaded.vision.model, "MiniMax-M3");
+    }
+
+    #[test]
+    fn missing_vision_inherits_saved_text() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ai-services.json");
+        std::fs::write(
+            &path,
+            r#"{"text":{"provider":"minimax","baseUrl":"https://api.minimaxi.com","apiKey":"sk-text","model":"MiniMax-M3"},"image":{"provider":"mock","baseUrl":"","apiKey":"","model":""},"video":{"provider":"mock","baseUrl":"","apiKey":"","model":""}}"#,
+        )
+        .unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.vision.provider, "minimax");
+        assert_eq!(loaded.vision.api_key, "sk-text");
+        assert_eq!(loaded.vision.model, "MiniMax-M3");
     }
 }

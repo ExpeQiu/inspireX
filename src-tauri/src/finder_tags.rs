@@ -1,8 +1,6 @@
 //! macOS Finder 标签（kMDItemUserTags）：侧栏色点、筛选、贴到文件。
 
-use crate::browse::{
-    default_local_root, item_from_path, ExternalKind, ExternalListing,
-};
+use crate::browse::{default_local_root, item_from_path, ExternalKind, ExternalListing};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
