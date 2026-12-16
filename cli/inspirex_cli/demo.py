@@ -120,7 +120,7 @@ def demo_health() -> dict[str, Any]:
 
 def demo_vprompt_status() -> dict[str, Any]:
     return {
-        "root": "/Volumes/Lexar/git/12 highvalue/VPromptStore",
+        "root": "/Volumes/Lexar/git/10 baseTools/AiforVideo/VPromptStore",
         "ready": True,
         "lastSyncAt": "2026-08-24T00:00:00+08:00",
         "lastRunId": "demo-sync",
@@ -134,7 +134,7 @@ def demo_vprompt_status() -> dict[str, Any]:
 def demo_vprompt_sync() -> dict[str, Any]:
     return {
         "runId": "demo-sync",
-        "root": "/Volumes/Lexar/git/12 highvalue/VPromptStore",
+        "root": "/Volumes/Lexar/git/10 baseTools/AiforVideo/VPromptStore",
         "categories": 11,
         "inserted": 0,
         "updated": 220,

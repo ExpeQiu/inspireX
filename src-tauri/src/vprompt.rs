@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub const SOURCE_KIND: &str = "vprompt";
 const IMAGE_DIR: &str = "图片提示词";
 const SAMPLE_FILE: &str = "样本集合.md";
-const DEFAULT_ROOT: &str = "/Volumes/Lexar/git/12 highvalue/VPromptStore";
+const DEFAULT_ROOT: &str = "/Volumes/Lexar/git/10 baseTools/AiforVideo/VPromptStore";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
