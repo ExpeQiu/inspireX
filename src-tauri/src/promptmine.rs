@@ -14,9 +14,16 @@ const HTTP_TIMEOUT_SECS: u64 = 90;
 const MINE_PROMPT: &str = "你是文生图提示词挖掘器。根据图片写出可直接用于文生图的中文结果。\
 只输出 JSON，不要解释：{\"name\":\"不超过12字的短名称\",\"body\":\"含主体、构图、光线、风格、色彩的提示词\"}";
 
-const TAG_PROMPT: &str = "你在给个人素材库打标签。只看画面里的主体内容，不要解释。\
-只输出 JSON：{\"tags\":[\"2到6个简短中文标签\"]}。\
-每个标签 1 到 8 个字，写具体主体，例如人、汽车、跑车、猫、建筑、食物。\
+/// 已有分类。`parent` 是上一级分类名，没有上级则为空。
+#[derive(Clone, Debug)]
+pub struct TagNode {
+    pub name: String,
+    pub parent: Option<String>,
+}
+
+const TAG_RULES: &str = "你在给个人素材库做分类。只看画面里的主体内容，不要解释。\
+只输出 JSON：{\"tags\":[\"最多6个标签\"]}。\
+每个标签 1 到 8 个字，不要空格，不要写斜杠。\
 不要写格式、画幅、颜色风格、拍摄手法。看不清主体就返回 {\"tags\":[]}。";
 
 pub fn mine_from_image(state: &AppState, path: String) -> Result<MinedPrompt, String> {
@@ -125,8 +132,12 @@ fn mock_vocab(digest: &[u8], path: &Path) -> (&'static str, &'static str, &'stat
     )
 }
 
-/// 看图写出主体内容标签。Mock 或无 Key 时不请求。
-pub fn tag_image_subjects(state: &AppState, path: &Path) -> Result<Option<Vec<String>>, String> {
+/// 看图写出主体分类。优先沿用 `catalog` 里的现有分级，覆盖不了才保留新标签。
+pub fn tag_image_subjects(
+    state: &AppState,
+    path: &Path,
+    catalog: &[TagNode],
+) -> Result<Option<Vec<String>>, String> {
     if !path.is_file() {
         return Ok(None);
     }
@@ -140,8 +151,8 @@ pub fn tag_image_subjects(state: &AppState, path: &Path) -> Result<Option<Vec<St
         );
         return Ok(None);
     }
-    let text = vision_text(state, path, TAG_PROMPT, provider == "minimax", 0.1)?;
-    let tags = parse_content_tags(&text);
+    let text = vision_text(state, path, &tag_prompt(catalog), provider == "minimax", 0.1)?;
+    let tags = align_content_tags(&parse_content_tags(&text), catalog);
     log::info!(
         target: "inspirex",
         "ai_tag_vision provider={} tags={} path={}",
@@ -180,6 +191,130 @@ pub fn parse_content_tags(text: &str) -> Vec<String> {
         }
     }
     tags
+}
+
+pub fn tag_prompt(catalog: &[TagNode]) -> String {
+    let lines = catalog_lines(catalog);
+    if lines.is_empty() {
+        return format!(
+            "{TAG_RULES}没有现有分类。按画面主体新建 2 到 6 个具体分类，例如人、汽车、跑车、猫、建筑、食物。"
+        );
+    }
+    format!(
+        "{TAG_RULES}现有分类分级如下，能对上的必须用原名，不要换说法：\n{}\n\
+优先从上面选择能覆盖画面主体的分类，可以多选。选了下级时，把它的上级也写进 tags。\
+只有现有分类都覆盖不了的主体，才新写分类。新分类不要和已有分类重复，也不要只是换个说法。",
+        lines.join("\n")
+    )
+}
+
+fn catalog_lines(catalog: &[TagNode]) -> Vec<String> {
+    let mut children: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+    let mut roots = Vec::new();
+    for node in catalog {
+        let name = node.name.trim();
+        if !content_tag_ok(name) {
+            continue;
+        }
+        let parent = node
+            .parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|parent| content_tag_ok(parent) && *parent != name);
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push(name);
+        } else {
+            roots.push(name);
+        }
+    }
+    roots.sort_by(|a, b| a.cmp(b));
+    roots.dedup();
+    let mut lines = Vec::new();
+    for root in roots {
+        push_catalog_line(root, 0, &mut children, &mut lines);
+    }
+    lines
+}
+
+fn push_catalog_line<'a>(
+    name: &'a str,
+    depth: usize,
+    children: &mut std::collections::BTreeMap<&'a str, Vec<&'a str>>,
+    lines: &mut Vec<String>,
+) {
+    if depth > 2 {
+        return;
+    }
+    let indent = "  ".repeat(depth);
+    lines.push(format!("{indent}- {name}"));
+    let mut kids = children.remove(name).unwrap_or_default();
+    kids.sort_by(|a, b| a.cmp(b));
+    kids.dedup();
+    for kid in kids {
+        push_catalog_line(kid, depth + 1, children, lines);
+    }
+}
+
+/// 已有分类用原名，并补上上级。现有分级覆盖不了的标签保留为新分类。
+pub fn align_content_tags(raw: &[String], catalog: &[TagNode]) -> Vec<String> {
+    let mut parents: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    for node in catalog {
+        let name = node.name.trim();
+        if !content_tag_ok(name) {
+            continue;
+        }
+        let parent = node
+            .parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|parent| content_tag_ok(parent) && *parent != name)
+            .map(str::to_string);
+        parents.insert(name.to_string(), parent);
+    }
+    let mut tags = Vec::new();
+    for label in raw {
+        let trimmed = label.trim();
+        let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let known = parents
+            .keys()
+            .find(|name| name.as_str() == trimmed || name.as_str() == compact)
+            .cloned();
+        if let Some(name) = known {
+            push_with_ancestors(&name, &parents, &mut tags);
+        } else if content_tag_ok(trimmed) {
+            push_tag(trimmed, &mut tags);
+        } else if content_tag_ok(&compact) {
+            push_tag(&compact, &mut tags);
+        }
+    }
+    tags
+}
+
+fn push_with_ancestors(
+    name: &str,
+    parents: &std::collections::BTreeMap<String, Option<String>>,
+    tags: &mut Vec<String>,
+) {
+    let mut chain = Vec::new();
+    let mut cursor = Some(name.to_string());
+    let mut guard = std::collections::BTreeSet::new();
+    while let Some(current) = cursor {
+        if !guard.insert(current.clone()) || chain.len() == 3 {
+            break;
+        }
+        chain.push(current.clone());
+        cursor = parents.get(&current).and_then(|parent| parent.clone());
+    }
+    for label in chain.iter().rev() {
+        push_tag(label, tags);
+    }
+}
+
+fn push_tag(label: &str, tags: &mut Vec<String>) {
+    if tags.len() == 6 || !content_tag_ok(label) || tags.iter().any(|tag| tag == label) {
+        return;
+    }
+    tags.push(label.to_string());
 }
 
 fn content_tag_ok(label: &str) -> bool {
@@ -417,11 +552,38 @@ mod tests {
     }
 
     #[test]
+    fn align_content_tags_keeps_existing_branch_and_new_label() {
+        let catalog = vec![
+            TagNode {
+                name: "汽车".into(),
+                parent: None,
+            },
+            TagNode {
+                name: "吉利银河L7".into(),
+                parent: Some("汽车".into()),
+            },
+            TagNode {
+                name: "未识别".into(),
+                parent: None,
+            },
+        ];
+        let tags = align_content_tags(
+            &["吉利银河 L7".into(), "摩托车".into(), "未识别".into()],
+            &catalog,
+        );
+        assert_eq!(tags, vec!["汽车".to_string(), "吉利银河L7".to_string(), "摩托车".to_string()]);
+        let prompt = tag_prompt(&catalog);
+        assert!(prompt.contains("吉利银河L7"), "{prompt}");
+        assert!(prompt.contains("覆盖不了"), "{prompt}");
+        assert!(!prompt.contains("未识别"), "{prompt}");
+    }
+
+    #[test]
     fn tag_image_skips_when_text_model_is_mock() {
         let dir = tempdir().unwrap();
         let png = write_png(dir.path(), "car.png", [20, 40, 80]);
         let state = AppState::for_test(dir.path().join("lib"));
-        assert!(tag_image_subjects(&state, &png).unwrap().is_none());
+        assert!(tag_image_subjects(&state, &png, &[]).unwrap().is_none());
     }
 
     #[test]

@@ -197,6 +197,32 @@ input {
   transform: rotate(90deg);
 }
 
+.nav-item-tree {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nav-item-tree .nav-item-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-item-tree .nav-count {
+  margin-left: auto;
+}
+
+.nav-chevron-hit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
 .nav-group-body {
   display: flex;
   flex-direction: column;
@@ -903,6 +929,136 @@ button.primary {
   border-radius: 10px;
 }
 
+.ai-tag-dialog {
+  width: min(640px, 94vw);
+}
+
+.ai-tag-list {
+  max-height: min(480px, 58vh);
+}
+
+.ai-tag-name,
+.ai-tag-result {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-tag-result {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.ai-tag-result-run,
+.ai-tag-result-ok {
+  color: var(--accent);
+}
+
+.ai-tag-result-fail {
+  color: var(--danger);
+  white-space: normal;
+}
+
+.ai-tag-thumb {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.ai-tag-thumb-empty {
+  display: block;
+}
+
+.ai-tag-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-tag-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+button.ai-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, #fff);
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+button.ai-tag-chip-off {
+  color: var(--muted);
+  background: transparent;
+  border-style: dashed;
+  text-decoration: line-through;
+}
+
+.folder-layout-dialog {
+  width: min(720px, 94vw);
+}
+
+.folder-layout-list {
+  max-height: min(480px, 58vh);
+}
+
+.source-folders-list li.folder-layout-swipe {
+  display: block;
+  position: relative;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  min-height: 0;
+}
+
+.folder-layout-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+
+.folder-layout-face select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.folder-layout-show {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.folder-layout-error {
+  margin: 8px 16px 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
 .source-folders-list li:not(.source-folders-empty) {
   display: flex;
   align-items: center;
@@ -912,6 +1068,102 @@ button.primary {
   border: 1px solid var(--line);
   border-radius: 10px;
   background: #fff;
+}
+
+.source-folders-list li.folder-layout-swipe {
+  display: block;
+  position: relative;
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  min-height: 0;
+}
+
+.folder-layout-reveal {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 88px;
+  border: 0;
+  background: var(--danger);
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.folder-layout-face {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 160px auto;
+  gap: 8px;
+  align-items: center;
+  min-height: 44px;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  touch-action: pan-y;
+}
+
+.folder-layout-rename {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 14px;
+}
+
+.folder-layout-face.is-picked {
+  border-color: var(--ink);
+  box-shadow: inset 3px 0 0 var(--ink);
+}
+
+.folder-layout-dialog .source-folders-foot {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.folder-layout-foot-actions,
+.folder-layout-foot-save {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.folder-layout-foot-actions button.danger {
+  color: var(--danger);
+}
+
+.folder-layout-foot-actions button:disabled {
+  opacity: 0.45;
+}
+
+.folder-layout-foot-actions select {
+  max-width: 160px;
+}
+
+.folder-layout-branch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border-left: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  vertical-align: 1px;
+}
+
+.source-folders-list li.ai-tag-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 88px;
+  padding: 8px 12px;
 }
 
 .source-folders-check {

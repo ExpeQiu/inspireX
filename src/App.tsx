@@ -273,6 +273,170 @@ type OrganizeResult = {
   categories?: string[];
 };
 
+type AiTagState = "wait" | "run" | "ok" | "empty" | "fail";
+
+type AiTagItem = {
+  key: string;
+  name: string;
+  kind: "入库" | "链接";
+  assetId?: string;
+  path?: string;
+  preview: string;
+  state: AiTagState;
+  tags: string[];
+  dropped: string[];
+  error?: string;
+};
+
+type AiTagSession = {
+  phase: "confirm" | "run" | "done";
+  scope: "picked" | "inbox";
+  items: AiTagItem[];
+  stopped: boolean;
+};
+
+function fileBase(path: string): string {
+  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return cut >= 0 ? path.slice(cut + 1) : path;
+}
+
+function AiTagDialog({
+  session,
+  saving,
+  onCancel,
+  onStart,
+  onStop,
+  onClose,
+  onToggleTag,
+  onConfirm,
+}: {
+  session: AiTagSession;
+  saving: boolean;
+  onCancel: () => void;
+  onStart: () => void;
+  onStop: () => void;
+  onClose: () => void;
+  onToggleTag: (key: string, tag: string) => void;
+  onConfirm: () => void;
+}) {
+  const finished = session.items.filter((item) => item.state !== "wait" && item.state !== "run").length;
+  const tagged = session.items.filter((item) => item.state === "ok").length;
+  const failed = session.items.filter((item) => item.state === "fail").length;
+  const running = session.items.find((item) => item.state === "run");
+  useEffect(() => {
+    if (!running) return;
+    document.querySelector(".ai-tag-row[data-state='run']")?.scrollIntoView({ block: "nearest" });
+  }, [running]);
+  const droppedCount = session.items.reduce((sum, item) => sum + (item.dropped?.length ?? 0), 0);
+  const lead =
+    session.phase === "confirm"
+      ? session.scope === "picked"
+        ? `已勾选 ${session.items.length} 张。确认后才会看图。能对上的现有分类会优先使用，对不上才新建，不移动原文件。`
+        : `当前没有勾选。确认后会打标未分类的全部 ${session.items.length} 张。`
+      : session.phase === "run"
+        ? `正在打标 ${finished}/${session.items.length}${running ? ` · ${running.name}` : ""}`
+        : `${session.stopped ? "已停止" : "打标结束"}。完成 ${finished}/${session.items.length}，写出标签 ${tagged} 张，失败 ${failed} 张。点标签可取消，确认后才会从分类里去掉。${droppedCount ? `已取消 ${droppedCount} 个。` : ""}`;
+  const dismiss = session.phase === "done" ? onClose : session.phase === "confirm" ? onCancel : undefined;
+  return (
+    <div className="source-folders-backdrop" role="presentation" onClick={dismiss}>
+      <div
+        className="source-folders ai-tag-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ai-tag-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="source-folders-head">
+          <h2 id="ai-tag-title">AI 打标</h2>
+          {session.phase === "run" ? null : (
+            <button type="button" className="source-folders-close" onClick={dismiss} aria-label="关闭">
+              ×
+            </button>
+          )}
+        </header>
+        <p className="source-folders-lead">{lead}</p>
+        <ul className="source-folders-list ai-tag-list">
+          {session.items.map((item) => {
+            const src = item.preview ? thumbSrc(item.preview, 160) : "";
+            const pending =
+              item.state === "wait"
+                ? "等待"
+                : item.state === "run"
+                  ? "看图中"
+                  : item.state === "empty"
+                    ? "没有主体标签"
+                    : item.state === "fail"
+                      ? item.error || "失败"
+                      : "";
+            return (
+              <li key={item.key} className="ai-tag-row" data-state={item.state}>
+                {src ? (
+                  <img className="ai-tag-thumb" src={src} alt="" />
+                ) : (
+                  <span className="ai-tag-thumb ai-tag-thumb-empty" />
+                )}
+                <div className="ai-tag-body">
+                  <span className="ai-tag-name" title={item.path || item.name}>
+                    {item.name}
+                  </span>
+                  {item.state === "ok" ? (
+                    <span className="ai-tag-tags">
+                      {item.tags.map((tag) => {
+                        const off = (item.dropped ?? []).includes(tag);
+                        return (
+                          <button
+                            key={tag}
+                            type="button"
+                            className={`ai-tag-chip${off ? " ai-tag-chip-off" : ""}`}
+                            aria-pressed={!off}
+                            disabled={saving || session.phase !== "done"}
+                            onClick={() => onToggleTag(item.key, tag)}
+                          >
+                            {tag}
+                          </button>
+                        );
+                      })}
+                    </span>
+                  ) : (
+                    <span className={`ai-tag-result ai-tag-result-${item.state}`}>{pending}</span>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+        <footer className="source-folders-foot">
+          {session.phase === "confirm" ? (
+            <>
+              <button type="button" onClick={onCancel}>
+                取消
+              </button>
+              <button type="button" className="source-folders-save" onClick={onStart}>
+                开始打标
+              </button>
+            </>
+          ) : null}
+          {session.phase === "run" ? (
+            <button type="button" onClick={onStop}>
+              停止
+            </button>
+          ) : null}
+          {session.phase === "done" ? (
+            <>
+              <button type="button" onClick={onClose} disabled={saving}>
+                关闭
+              </button>
+              <button type="button" className="source-folders-save" onClick={onConfirm} disabled={saving}>
+                {saving ? "确认中…" : "确认"}
+              </button>
+            </>
+          ) : null}
+        </footer>
+      </div>
+    </div>
+  );
+}
+
 function isVideoFile(name: string): boolean {
   return /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(name);
 }
@@ -282,6 +446,779 @@ const ORGANIZE_PREFIX = "整理/";
 function organizeLabel(tag: string, dim: string): string | null {
   const prefix = `${ORGANIZE_PREFIX}${dim}/`;
   return tag.startsWith(prefix) ? tag.slice(prefix.length) : null;
+}
+
+const AI_TAG_PREFIX = "整理/AI标/";
+
+function aiTagLabels(tags: string[]): string[] {
+  return tags
+    .filter((tag) => tag.startsWith(AI_TAG_PREFIX))
+    .map((tag) => tag.slice(AI_TAG_PREFIX.length))
+    .filter((label) => label.length > 0 && !label.includes("/"));
+}
+
+type AiSubjectGroup = {
+  label: string;
+  assetIds: string[];
+  paths: string[];
+};
+
+type FolderLayoutEntry = {
+  parentId: string | null;
+  showInLibrary: boolean;
+};
+
+const FOLDER_LAYOUT_KEY = "inspirex.folderLayout";
+
+function readFolderLayout(): Record<string, FolderLayoutEntry> {
+  try {
+    const raw = localStorage.getItem(FOLDER_LAYOUT_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, Partial<FolderLayoutEntry>>;
+    const next: Record<string, FolderLayoutEntry> = {};
+    for (const [id, entry] of Object.entries(parsed ?? {})) {
+      if (!entry || typeof entry !== "object") continue;
+      next[id] = {
+        parentId: typeof entry.parentId === "string" && entry.parentId ? entry.parentId : null,
+        showInLibrary: entry.showInLibrary !== false,
+      };
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+function writeFolderLayout(layout: Record<string, FolderLayoutEntry>) {
+  localStorage.setItem(FOLDER_LAYOUT_KEY, JSON.stringify(layout));
+}
+
+function withFolderSidebarVisible(
+  layout: Record<string, FolderLayoutEntry>,
+  id: string,
+  visible: boolean,
+): Record<string, FolderLayoutEntry> {
+  const parentId = layout[id]?.parentId ?? null;
+  const next = { ...layout };
+  if (visible && !parentId) {
+    delete next[id];
+    return next;
+  }
+  next[id] = { parentId, showInLibrary: visible };
+  return next;
+}
+
+function layoutParent(layout: Record<string, FolderLayoutEntry>, id: string): string | null {
+  const parent = layout[id]?.parentId;
+  return parent || null;
+}
+
+function layoutLevel(
+  layout: Record<string, FolderLayoutEntry>,
+  id: string,
+  guard: Set<string> = new Set(),
+): 1 | 2 | 3 {
+  if (guard.has(id)) return 1;
+  guard.add(id);
+  const parent = layoutParent(layout, id);
+  if (!parent || parent === id) return 1;
+  const parentLevel = layoutLevel(layout, parent, guard);
+  return parentLevel >= 2 ? 3 : ((parentLevel + 1) as 2 | 3);
+}
+
+type SubjectNode = { label: string; count: number; id: string | null; children: SubjectNode[] };
+
+function subjectTree(
+  buckets: [string, number][],
+  folders: Folder[],
+  layout: Record<string, FolderLayoutEntry>,
+): SubjectNode[] {
+  const idOf = (label: string) =>
+    folders.find((folder) => folder.name === label && !folder.parentId)?.id ??
+    folders.find((folder) => folder.name === label)?.id ??
+    null;
+  const nodes: SubjectNode[] = buckets.map(([label, count]) => ({
+    label,
+    count,
+    id: idOf(label),
+    children: [],
+  }));
+  const byId = new Map(nodes.filter((node) => node.id).map((node) => [node.id as string, node]));
+  const roots: SubjectNode[] = [];
+  for (const node of nodes) {
+    const parent = node.id ? layoutParent(layout, node.id) : null;
+    const parentNode = parent ? byId.get(parent) : undefined;
+    if (parentNode && parentNode !== node) parentNode.children.push(node);
+    else roots.push(node);
+  }
+  return roots;
+}
+
+function subjectNavRows(
+  buckets: [string, number][],
+  folders: Folder[],
+  layout: Record<string, FolderLayoutEntry>,
+  folded: Record<string, boolean>,
+) {
+  const rows: { label: string; count: number; depth: number; hasChildren: boolean }[] = [];
+  const walk = (list: SubjectNode[], depth: number) => {
+    list.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "zh"));
+    for (const node of list) {
+      const hasChildren = node.children.length > 0;
+      rows.push({ label: node.label, count: node.count, depth, hasChildren });
+      if (!folded[node.label]) walk(node.children, Math.min(depth + 1, 2));
+    }
+  };
+  walk(subjectTree(buckets, folders, layout), 0);
+  return rows;
+}
+
+/** 点某一级时，网格包含它自己和下面每一级里的图片。 */
+function subjectBranchLabels(
+  label: string,
+  buckets: [string, number][],
+  folders: Folder[],
+  layout: Record<string, FolderLayoutEntry>,
+): Set<string> {
+  const scope = new Set<string>([label]);
+  const walk = (list: SubjectNode[]): boolean => {
+    for (const node of list) {
+      if (node.label === label) {
+        const collect = (item: SubjectNode) => {
+          scope.add(item.label);
+          item.children.forEach(collect);
+        };
+        collect(node);
+        return true;
+      }
+      if (walk(node.children)) return true;
+    }
+    return false;
+  };
+  walk(subjectTree(buckets, folders, layout));
+  return scope;
+}
+
+function libraryFolderRows(folders: Folder[], layout: Record<string, FolderLayoutEntry>) {
+  const visible = new Set(
+    folders.filter((folder) => layout[folder.id]?.showInLibrary !== false).map((folder) => folder.id),
+  );
+  const byParent = new Map<string | null, Folder[]>();
+  for (const folder of folders) {
+    if (!visible.has(folder.id)) continue;
+    let parent = layoutParent(layout, folder.id);
+    if (!parent || !visible.has(parent) || layoutLevel(layout, folder.id) === 1) parent = null;
+    const list = byParent.get(parent) ?? [];
+    list.push(folder);
+    byParent.set(parent, list);
+  }
+  for (const list of byParent.values()) {
+    list.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+  }
+  const rows: { folder: Folder; depth: number }[] = [];
+  const walk = (parent: string | null, depth: number) => {
+    if (depth > 2) return;
+    for (const folder of byParent.get(parent) ?? []) {
+      rows.push({ folder, depth });
+      walk(folder.id, depth + 1);
+    }
+  };
+  walk(null, 0);
+  return rows;
+}
+
+function layoutTreeRows(folders: Folder[], draft: Record<string, FolderLayoutEntry>) {
+  const ids = new Set(folders.map((folder) => folder.id));
+  const byParent = new Map<string | null, Folder[]>();
+  for (const folder of folders) {
+    let parent = draft[folder.id]?.parentId ?? null;
+    if (!parent || parent === folder.id || !ids.has(parent)) parent = null;
+    const list = byParent.get(parent) ?? [];
+    list.push(folder);
+    byParent.set(parent, list);
+  }
+  for (const list of byParent.values()) {
+    list.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+  }
+  const rows: { folder: Folder; depth: number }[] = [];
+  const seen = new Set<string>();
+  const walk = (parent: string | null, depth: number) => {
+    if (depth > 2) return;
+    for (const folder of byParent.get(parent) ?? []) {
+      if (seen.has(folder.id)) continue;
+      seen.add(folder.id);
+      rows.push({ folder, depth });
+      walk(folder.id, depth + 1);
+    }
+  };
+  walk(null, 0);
+  for (const folder of folders) {
+    if (!seen.has(folder.id)) rows.push({ folder, depth: 0 });
+  }
+  return rows;
+}
+
+function layoutDescendants(draft: Record<string, FolderLayoutEntry>, id: string) {
+  const out = new Set<string>();
+  const stack = [id];
+  while (stack.length > 0) {
+    const current = stack.pop() as string;
+    for (const [other, row] of Object.entries(draft)) {
+      if (row.parentId !== current || out.has(other)) continue;
+      out.add(other);
+      stack.push(other);
+    }
+  }
+  return out;
+}
+
+function layoutSubtreeExtra(draft: Record<string, FolderLayoutEntry>, id: string, guard: Set<string> = new Set()) {
+  if (guard.has(id)) return 0;
+  guard.add(id);
+  let extra = 0;
+  for (const [other, row] of Object.entries(draft)) {
+    if (row.parentId !== id) continue;
+    extra = Math.max(extra, 1 + layoutSubtreeExtra(draft, other, guard));
+  }
+  return extra;
+}
+
+function layoutDraftDepth(draft: Record<string, FolderLayoutEntry>, id: string, guard: Set<string> = new Set()) {
+  if (guard.has(id)) return 0;
+  guard.add(id);
+  const parent = draft[id]?.parentId;
+  if (!parent || parent === id || !draft[parent]) return 0;
+  return Math.min(2, layoutDraftDepth(draft, parent, guard) + 1);
+}
+
+function layoutChainDepth(draft: Record<string, FolderLayoutEntry>, id: string, guard: Set<string> = new Set()) {
+  if (guard.has(id)) return 0;
+  guard.add(id);
+  const parent = draft[id]?.parentId;
+  if (!parent || parent === id || !draft[parent]) return 0;
+  return layoutChainDepth(draft, parent, guard) + 1;
+}
+
+function forgetFolder(draft: Record<string, FolderLayoutEntry>, id: string, adoptParent: string | null) {
+  const next: Record<string, FolderLayoutEntry> = {};
+  for (const [key, row] of Object.entries(draft)) {
+    if (key === id) continue;
+    next[key] = row.parentId === id ? { ...row, parentId: adoptParent } : row;
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const key of Object.keys(next)) {
+      if (layoutChainDepth(next, key) > 2) {
+        next[key] = { ...next[key], parentId: null };
+        changed = true;
+      }
+    }
+  }
+  return next;
+}
+
+function retargetFolder(draft: Record<string, FolderLayoutEntry>, from: string, to: string) {
+  const row = draft[from] ?? { parentId: null, showInLibrary: true };
+  const next: Record<string, FolderLayoutEntry> = { ...draft, [to]: { ...row, parentId: row.parentId === from ? null : row.parentId } };
+  delete next[from];
+  for (const [key, entry] of Object.entries(next)) {
+    if (entry.parentId === from) next[key] = { ...entry, parentId: to };
+  }
+  return next;
+}
+
+async function transferFolderMembers(from: Folder, to: Folder) {
+  const contents = await invoke<FolderContents>("list_folder_contents", { folderId: from.id });
+  const assetIds = contents.assets.map((asset) => asset.id);
+  const paths = contents.media.map((item) => item.path);
+  if (assetIds.length > 0 || paths.length > 0) {
+    await invoke("add_to_folder", { folderId: to.id, assetIds, paths });
+  }
+  for (const asset of contents.assets) {
+    const tags = [...new Set(asset.tags.map((tag) => (tag === from.name ? to.name : tag === `${AI_TAG_PREFIX}${from.name}` ? `${AI_TAG_PREFIX}${to.name}` : tag)))];
+    if (tags.join("\0") !== asset.tags.join("\0")) {
+      await invoke("set_asset_tags", { assetId: asset.id, tags });
+    }
+  }
+}
+
+async function eraseFolder(folder: Folder) {
+  await invoke("delete_folder", { folderId: folder.id });
+  writeHiddenSubjectFolders([...new Set([...readHiddenSubjectFolders(), folder.name])]);
+}
+
+function FolderLayoutDialog({
+  folders,
+  layout,
+  onClose,
+  onSave,
+  onChanged,
+}: {
+  folders: Folder[];
+  layout: Record<string, FolderLayoutEntry>;
+  onClose: () => void;
+  onSave: (next: Record<string, FolderLayoutEntry>) => void;
+  onChanged: () => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<Record<string, FolderLayoutEntry>>(() => {
+    const next: Record<string, FolderLayoutEntry> = {};
+    for (const folder of folders) {
+      const parentId = layout[folder.id]?.parentId ?? null;
+      next[folder.id] = {
+        parentId: parentId && parentId !== folder.id ? parentId : null,
+        showInLibrary: layout[folder.id]?.showInLibrary !== false,
+      };
+    }
+    return next;
+  });
+  const [error, setError] = useState("");
+  const [catalog, setCatalog] = useState(folders);
+  const [busyId, setBusyId] = useState("");
+  const [editingId, setEditingId] = useState("");
+  const [nameDraft, setNameDraft] = useState("");
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [mergeTarget, setMergeTarget] = useState("");
+  const [picked, setPicked] = useState<string[]>([]);
+  const anchorRef = useRef("");
+  const [swipeId, setSwipeId] = useState("");
+  const [swipeX, setSwipeX] = useState(0);
+  const swipeRef = useRef<{ id: string; startX: number; pointerId: number } | null>(null);
+  useEffect(() => {
+    setCatalog(folders);
+  }, [folders]);
+  const ordered = [...catalog].sort((a, b) => a.name.localeCompare(b.name, "zh"));
+  const setRow = (id: string, patch: Partial<FolderLayoutEntry>) => {
+    setDraft((current) => ({
+      ...current,
+      [id]: { ...(current[id] ?? { parentId: null, showInLibrary: true }), ...patch },
+    }));
+    setError("");
+  };
+  const resetSwipe = () => {
+    swipeRef.current = null;
+    setSwipeId("");
+    setSwipeX(0);
+  };
+  const removeOne = async (folder: Folder) => {
+    if (busyId) return;
+    const ok = window.confirm(`删除分类「${folder.name}」？\n只去掉这个分类，不删除图片。它的下级会升到上一级。`);
+    if (!ok) {
+      resetSwipe();
+      return;
+    }
+    setBusyId(folder.id);
+    setError("");
+    try {
+      const adopt = draft[folder.id]?.parentId ?? null;
+      await eraseFolder(folder);
+      setDraft((current) => forgetFolder(current, folder.id, adopt));
+      setCatalog((current) => current.filter((item) => item.id !== folder.id));
+      setEditingId("");
+      setMergeOpen(false);
+      setPicked((current) => current.filter((id) => id !== folder.id));
+      resetSwipe();
+      await onChanged();
+    } catch (err) {
+      setError(`删除「${folder.name}」失败：${err}`);
+      resetSwipe();
+    } finally {
+      setBusyId("");
+    }
+  };
+  const commitRename = async (folder: Folder) => {
+    const name = nameDraft.trim();
+    if (!name || name === folder.name) {
+      setEditingId("");
+      return;
+    }
+    if (ordered.some((item) => item.id !== folder.id && item.name === name)) {
+      setError(`已有分类「${name}」。`);
+      return;
+    }
+    setBusyId(folder.id);
+    setError("");
+    try {
+      const created = await invoke<Folder>("create_folder", { name });
+      await transferFolderMembers(folder, created);
+      await eraseFolder(folder);
+      setDraft((current) => retargetFolder(current, folder.id, created.id));
+      setCatalog((current) => current.map((item) => (item.id === folder.id ? { ...created, itemCount: folder.itemCount } : item)));
+      setEditingId("");
+      await onChanged();
+    } catch (err) {
+      setError(`修改「${folder.name}」失败：${err}`);
+    } finally {
+      setBusyId("");
+    }
+  };
+  const pickedFolders = () => ordered.filter((folder) => picked.includes(folder.id));
+  const removePicked = async () => {
+    const folders = pickedFolders();
+    if (!folders.length || busyId) return;
+    const label = folders.length === 1 ? `「${folders[0].name}」` : `这 ${folders.length} 个分类`;
+    const ok = window.confirm(`删除${label}？\n只去掉分类，不删除图片。下级会升到上一级。`);
+    if (!ok) return;
+    setBusyId(folders[0].id);
+    setError("");
+    const gone = new Set<string>();
+    try {
+      let next = draft;
+      const ranked = [...folders].sort((a, b) => layoutChainDepth(next, b.id) - layoutChainDepth(next, a.id));
+      for (const folder of ranked) {
+        const adopt = next[folder.id]?.parentId ?? null;
+        await eraseFolder(folder);
+        next = forgetFolder(next, folder.id, adopt);
+        gone.add(folder.id);
+      }
+      setDraft(next);
+      setCatalog((current) => current.filter((item) => !gone.has(item.id)));
+      setPicked([]);
+      setEditingId("");
+      setMergeOpen(false);
+      await onChanged();
+    } catch (err) {
+      setCatalog((current) => current.filter((item) => !gone.has(item.id)));
+      setPicked((current) => current.filter((id) => !gone.has(id)));
+      setError(`删除失败：${err}`);
+    } finally {
+      setBusyId("");
+    }
+  };
+  const commitMerge = async () => {
+    const target = ordered.find((item) => item.id === mergeTarget);
+    const folders = pickedFolders().filter((folder) => folder.id !== target?.id);
+    if (!target || folders.length === 0) {
+      setError("先选择要合并进去的分类。");
+      return;
+    }
+    const names = folders.map((folder) => `「${folder.name}」`).join("、");
+    const ok = window.confirm(`把${names}合并进「${target.name}」？\n图片改挂到「${target.name}」，这些分类会去掉。`);
+    if (!ok) return;
+    setBusyId(folders[0].id);
+    setError("");
+    const gone = new Set<string>();
+    try {
+      let next = draft;
+      const ranked = [...folders].sort((a, b) => layoutChainDepth(next, b.id) - layoutChainDepth(next, a.id));
+      for (const folder of ranked) {
+        await transferFolderMembers(folder, target);
+        await eraseFolder(folder);
+        next = forgetFolder(next, folder.id, target.id);
+        gone.add(folder.id);
+      }
+      setDraft(next);
+      setCatalog((current) => current.filter((item) => !gone.has(item.id)));
+      setPicked([]);
+      setMergeOpen(false);
+      setMergeTarget("");
+      await onChanged();
+    } catch (err) {
+      setCatalog((current) => current.filter((item) => !gone.has(item.id)));
+      setPicked((current) => current.filter((id) => !gone.has(id)));
+      setError(`合并失败：${err}`);
+    } finally {
+      setBusyId("");
+    }
+  };
+  const pickFolder = (id: string, event: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }) => {
+    const ids = layoutTreeRows(ordered, draft).map((row) => row.folder.id);
+    setPicked((current) => {
+      if (event.shiftKey && anchorRef.current) {
+        const start = ids.indexOf(anchorRef.current);
+        const end = ids.indexOf(id);
+        if (start < 0 || end < 0) return [id];
+        const [from, to] = start < end ? [start, end] : [end, start];
+        return ids.slice(from, to + 1);
+      }
+      if (event.metaKey || event.ctrlKey) {
+        return current.includes(id) ? current.filter((item) => item !== id) : [...current, id];
+      }
+      return current.length === 1 && current[0] === id ? [] : [id];
+    });
+    if (!event.shiftKey) anchorRef.current = id;
+    setEditingId("");
+    setMergeOpen(false);
+  };
+  const onSwipeDown = (folderId: string, event: ReactPointerEvent<HTMLDivElement>) => {
+    if (busyId) return;
+    const target = event.target as HTMLElement;
+    if (target.closest("button, select, input, label, a")) return;
+    swipeRef.current = { id: folderId, startX: event.clientX, pointerId: event.pointerId };
+    setSwipeId(folderId);
+    setSwipeX(0);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+  const onSwipeMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = swipeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    setSwipeX(Math.max(0, Math.min(88, event.clientX - drag.startX)));
+  };
+  const onSwipeUp = (folder: Folder, event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = swipeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = Math.max(0, event.clientX - drag.startX);
+    if (dx > 72) {
+      void removeOne(folder);
+      return;
+    }
+    resetSwipe();
+    if (dx < 8) pickFolder(folder.id, event);
+  };
+  const save = () => {
+    for (const folder of ordered) {
+      const row = draft[folder.id];
+      if (!row?.parentId) continue;
+      const seen = new Set<string>();
+      let cursor: string | null = folder.id;
+      let depth = 0;
+      while (cursor) {
+        if (seen.has(cursor)) {
+          setError(`「${folder.name}」的上级形成了循环。`);
+          return;
+        }
+        seen.add(cursor);
+        const parentId = draft[cursor]?.parentId ?? null;
+        if (!parentId) break;
+        if (!draft[parentId]) {
+          setError(`「${folder.name}」的上级不存在。`);
+          return;
+        }
+        depth += 1;
+        if (depth > 2) {
+          setError(`「${folder.name}」超过三级。`);
+          return;
+        }
+        cursor = parentId;
+      }
+    }
+    const next: Record<string, FolderLayoutEntry> = {};
+    for (const folder of ordered) {
+      const row = draft[folder.id];
+      if (!row) continue;
+      const parentId = row.parentId && row.parentId !== folder.id ? row.parentId : null;
+      if (!parentId && row.showInLibrary) continue;
+      next[folder.id] = {
+        parentId,
+        showInLibrary: row.showInLibrary,
+      };
+    }
+    onSave(next);
+  };
+  return (
+    <div className="source-folders-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="source-folders folder-layout-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="folder-layout-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="source-folders-head">
+          <h2 id="folder-layout-title">分类分级</h2>
+          <button type="button" className="source-folders-close" onClick={onClose} aria-label="关闭">
+            ×
+          </button>
+        </header>
+        <p className="source-folders-lead">
+          选上级后挂到对应分类下面，不选就是一级。最多三级。点一行单选，按住 Shift 或 ⌘ 可多选，再用底部的修改、删除、合并。向右滑动可删除这一条。勾选「素材库」的才会出现在素材库侧栏。图片仍留在原分类里。
+        </p>
+        <ul className="source-folders-list folder-layout-list">
+          {ordered.length === 0 ? <li className="source-folders-empty">还没有分类。</li> : null}
+          {layoutTreeRows(ordered, draft).map(({ folder, depth }) => {
+            const row = draft[folder.id] ?? { parentId: null, showInLibrary: true };
+            const blocked = layoutDescendants(draft, folder.id);
+            blocked.add(folder.id);
+            const extra = layoutSubtreeExtra(draft, folder.id);
+            const parents = ordered.filter((candidate) => {
+              if (blocked.has(candidate.id)) return false;
+              return layoutDraftDepth(draft, candidate.id) + 1 + extra <= 2;
+            });
+            const offset = swipeId === folder.id ? swipeX : 0;
+            const selected = picked.includes(folder.id);
+            return (
+              <li key={folder.id} className="folder-layout-swipe" data-depth={depth} style={{ marginLeft: depth * 20 }}>
+                <button type="button" className="folder-layout-reveal" onClick={() => void removeOne(folder)}>
+                  删除
+                </button>
+                <div
+                  className={`folder-layout-face${selected ? " is-picked" : ""}`}
+                  aria-selected={selected}
+                  style={{ transform: `translateX(${offset}px)` }}
+                  onPointerDown={(event) => onSwipeDown(folder.id, event)}
+                  onPointerMove={onSwipeMove}
+                  onPointerUp={(event) => onSwipeUp(folder, event)}
+                  onPointerCancel={resetSwipe}
+                >
+                  {editingId === folder.id ? (
+                    <input
+                      className="folder-layout-rename"
+                      aria-label={`${folder.name}的新名称`}
+                      value={nameDraft}
+                      autoFocus
+                      onChange={(event) => setNameDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void commitRename(folder);
+                        if (event.key === "Escape") setEditingId("");
+                      }}
+                    />
+                  ) : (
+                    <span className="folder-layout-name" title={folder.name}>
+                      {depth > 0 ? <span className="folder-layout-branch" aria-hidden="true" /> : null}
+                      {folder.name}
+                      {folder.itemCount ? <span className="nav-count">{folder.itemCount}</span> : null}
+                    </span>
+                  )}
+                  <select
+                    aria-label={`${folder.name}的上级`}
+                    value={row.parentId ?? ""}
+                    onChange={(event) => setRow(folder.id, { parentId: event.target.value || null })}
+                  >
+                    <option value="">无上级</option>
+                    {parents.map((parent) => (
+                      <option key={parent.id} value={parent.id}>
+                        {parent.name}
+                      </option>
+                    ))}
+                  </select>
+                  <label className="folder-layout-show">
+                    <input
+                      type="checkbox"
+                      checked={row.showInLibrary}
+                      onChange={(event) => setRow(folder.id, { showInLibrary: event.target.checked })}
+                    />
+                    素材库
+                  </label>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+        {error ? <p className="folder-layout-error">{error}</p> : null}
+        <footer className="source-folders-foot">
+          <div className="folder-layout-foot-actions">
+            {editingId ? (
+              <>
+                <button
+                  type="button"
+                  disabled={!!busyId}
+                  onClick={() => {
+                    const folder = ordered.find((item) => item.id === editingId);
+                    if (folder) void commitRename(folder);
+                  }}
+                >
+                  完成
+                </button>
+                <button type="button" onClick={() => setEditingId("")}>
+                  取消修改
+                </button>
+              </>
+            ) : mergeOpen ? (
+              <>
+                <select aria-label="合并到" value={mergeTarget} onChange={(event) => setMergeTarget(event.target.value)}>
+                  <option value="">合并到…</option>
+                  {ordered
+                    .filter((candidate) => {
+                      if (picked.includes(candidate.id)) return false;
+                      return !picked.some((id) => layoutDescendants(draft, id).has(candidate.id));
+                    })
+                    .map((candidate) => (
+                      <option key={candidate.id} value={candidate.id}>
+                        {candidate.name}
+                      </option>
+                    ))}
+                </select>
+                <button type="button" disabled={!!busyId} onClick={() => void commitMerge()}>
+                  合并
+                </button>
+                <button type="button" onClick={() => setMergeOpen(false)}>
+                  取消合并
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={picked.length !== 1 || !!busyId}
+                  onClick={() => {
+                    const folder = ordered.find((item) => item.id === picked[0]);
+                    if (!folder) return;
+                    setEditingId(folder.id);
+                    setNameDraft(folder.name);
+                  }}
+                >
+                  修改
+                </button>
+                <button type="button" className="danger" disabled={picked.length === 0 || !!busyId} onClick={() => void removePicked()}>
+                  删除
+                </button>
+                <button
+                  type="button"
+                  disabled={picked.length === 0 || !!busyId}
+                  onClick={() => {
+                    setMergeOpen(true);
+                    setMergeTarget("");
+                    setEditingId("");
+                  }}
+                >
+                  合并
+                </button>
+              </>
+            )}
+          </div>
+          <div className="folder-layout-foot-save">
+            <button type="button" onClick={onClose}>
+              取消
+            </button>
+            <button type="button" className="source-folders-save" onClick={save}>
+              保存
+            </button>
+          </div>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+/** 主体侧栏只收 AI 打标：入库图看「整理/AI标/」，链接图看同名分类里的路径。规则归类不计入。 */
+function buildAiSubjects(list: Asset[], contents: FolderContents[]): AiSubjectGroup[] {
+  const byLabel = new Map<string, { assetIds: Set<string>; paths: Set<string> }>();
+  const touch = (label: string) => {
+    let row = byLabel.get(label);
+    if (!row) {
+      row = { assetIds: new Set(), paths: new Set() };
+      byLabel.set(label, row);
+    }
+    return row;
+  };
+  for (const asset of list) {
+    if (isVideoFile(asset.filename)) continue;
+    for (const label of aiTagLabels(asset.tags)) touch(label).assetIds.add(asset.id);
+  }
+  for (const block of contents) {
+    if (block.folder.parentId) continue;
+    const label = block.folder.name.trim();
+    if (!label) continue;
+    for (const asset of block.assets) {
+      if (aiTagLabels(asset.tags).includes(label)) touch(label).assetIds.add(asset.id);
+    }
+    for (const item of block.media) {
+      if (item.kind === "video" || isVideoFile(item.name || item.path)) continue;
+      touch(label).paths.add(item.path);
+    }
+  }
+  return [...byLabel.entries()]
+    .map(([label, row]) => ({
+      label,
+      assetIds: [...row.assetIds],
+      paths: [...row.paths],
+    }))
+    .filter((row) => row.assetIds.length + row.paths.length > 0)
+    .sort(
+      (a, b) =>
+        b.assetIds.length + b.paths.length - (a.assetIds.length + a.paths.length) ||
+        a.label.localeCompare(b.label, "zh"),
+    );
 }
 
 function organizeGroups(list: Asset[], dim: string, bucket: string | null) {
@@ -319,6 +1256,21 @@ function readHiddenSubjectFolders(): string[] {
 
 function writeHiddenSubjectFolders(names: string[]) {
   localStorage.setItem(HIDDEN_SUBJECT_FOLDERS_KEY, JSON.stringify([...new Set(names)]));
+}
+
+function aiTagTaxonomy(folders: Folder[], layout: Record<string, FolderLayoutEntry>) {
+  const hidden = new Set(readHiddenSubjectFolders());
+  return folders
+    .filter((folder) => folder.name && folder.name !== "未识别" && !hidden.has(folder.name))
+    .map((folder) => {
+      const parentId = layout[folder.id]?.parentId ?? null;
+      const parent = parentId ? folders.find((item) => item.id === parentId) : undefined;
+      const parentName =
+        parent && parent.name !== folder.name && parent.name !== "未识别" && !hidden.has(parent.name)
+          ? parent.name
+          : null;
+      return { name: folder.name, parent: parentName };
+    });
 }
 
 function organizeTagText(tags: string[]): string {
@@ -1251,11 +2203,14 @@ export default function App() {
   const [navOpen, setNavOpen] = useState<Record<string, boolean>>({
     folder: true,
     "org-主体": true,
-    "org-来源": true,
-    "org-媒体类型": true,
+    "org-来源": false,
+    "org-媒体类型": false,
   });
   const toggleNav = (key: string) =>
     setNavOpen((cur) => ({ ...cur, [key]: !cur[key] }));
+  const [subjectFolded, setSubjectFolded] = useState<Record<string, boolean>>({});
+  const toggleSubjectFold = (label: string) =>
+    setSubjectFolded((current) => ({ ...current, [label]: !current[label] }));
   const [lastNavModule, setLastNavModule] = useState<
     "library" | "generate" | "collect" | "cloud" | "subscribe"
   >(
@@ -1297,6 +2252,9 @@ export default function App() {
   const [categorizedIds, setCategorizedIds] = useState<Set<string>>(() => new Set());
   const [categorizedPaths, setCategorizedPaths] = useState<Set<string>>(() => new Set());
   const [organizeLinked, setOrganizeLinked] = useState<ExternalItem[]>([]);
+  const [aiSubjects, setAiSubjects] = useState<AiSubjectGroup[]>([]);
+  const [folderLayout, setFolderLayout] = useState<Record<string, FolderLayoutEntry>>(readFolderLayout);
+  const [folderLayoutOpen, setFolderLayoutOpen] = useState(false);
   const libAnchorRef = useRef<string | null>(null);
   const [photosPerson, setPhotosPerson] = useState<string | null>(null);
   const [photosPlace, setPhotosPlace] = useState<string | null>(null);
@@ -2444,6 +3402,8 @@ export default function App() {
   }, [picked]);
 
   const [organizeAction, setOrganizeAction] = useState<"" | "rules" | "ai">("");
+  const [aiTag, setAiTag] = useState<AiTagSession | null>(null);
+  const aiTagStopRef = useRef(false);
 
   const applyOrganizeList = async () => {
     const [lib, list, tagList, folds] = await Promise.all([
@@ -2486,6 +3446,16 @@ export default function App() {
     setCategorizedPaths(new Set(pathIds));
     setOrganizeLinked(linkedMedia);
     setFolders(folds);
+    const roots = folds.filter((folder) => !folder.parentId);
+    try {
+      const contents = await Promise.all(
+        roots.map((folder) => invoke<FolderContents>("list_folder_contents", { folderId: folder.id })),
+      );
+      setAiSubjects(buildAiSubjects(list, contents));
+    } catch (e) {
+      console.warn("[inspirex]", { event: "ai_subject_index_fail", err: String(e) });
+      setAiSubjects(buildAiSubjects(list, []));
+    }
     setLibraryMedia([]);
     setLibraryMediaTruncated(false);
     setLibraryMediaTotal(0);
@@ -2514,7 +3484,7 @@ export default function App() {
     }
   }, []);
 
-  const organizeWithAi = useCallback(async () => {
+  const aiTagTargets = useCallback(() => {
     const root = info?.libraryPath ?? "";
     const taken = new Set(
       assets
@@ -2534,52 +3504,202 @@ export default function App() {
     const pickedPaths = [...browseSelected].filter((path) => poolPaths.includes(path));
     let assetIds = pickedAssets;
     let paths = pickedPaths;
+    let scope: AiTagSession["scope"] = "picked";
     if (assetIds.length + paths.length === 0 && selected && poolAssets.some((asset) => asset.id === selected.id)) {
       assetIds = [selected.id];
     }
     if (assetIds.length + paths.length === 0) {
       assetIds = poolAssets.map((asset) => asset.id);
       paths = poolPaths;
+      scope = "inbox";
     }
-    if (assetIds.length + paths.length === 0) {
+    const items: AiTagItem[] = [
+      ...assetIds.map((id) => {
+        const asset = assets.find((item) => item.id === id);
+        return {
+          key: `asset:${id}`,
+          name: asset?.filename || id,
+          kind: "入库" as const,
+          assetId: id,
+          preview: asset ? assetFile(root, asset.storedPath) : "",
+          state: "wait" as const,
+          tags: [],
+          dropped: [],
+        };
+      }),
+      ...paths.map((path) => ({
+        key: `path:${path}`,
+        name: organizeLinked.find((item) => item.path === path)?.name || fileBase(path),
+        kind: "链接" as const,
+        path,
+        preview: path,
+        state: "wait" as const,
+        tags: [] as string[],
+        dropped: [] as string[],
+      })),
+    ];
+    return { scope, items };
+  }, [
+    assets,
+    browseSelected,
+    categorizedIds,
+    categorizedPaths,
+    info?.libraryPath,
+    libSelected,
+    organizeLinked,
+    selected,
+  ]);
+
+  const openAiTag = useCallback(() => {
+    if (aiTag?.phase === "run") return;
+    const { scope, items } = aiTagTargets();
+    if (items.length === 0) {
       setStatus("没有可打标的图片");
       return;
     }
+    aiTagStopRef.current = false;
+    setAiTag({ phase: "confirm", scope, items, stopped: false });
+    console.info("[inspirex]", { event: "ai_tag_confirm", scope, count: items.length });
+  }, [aiTag?.phase, aiTagTargets]);
+
+  const patchAiTag = (key: string, patch: Partial<AiTagItem>) => {
+    setAiTag((current) =>
+      current
+        ? {
+            ...current,
+            items: current.items.map((item) => (item.key === key ? { ...item, ...patch } : item)),
+          }
+        : current,
+    );
+  };
+
+  const runAiTag = useCallback(async () => {
+    const current = aiTag;
+    if (!current || current.phase !== "confirm") return;
+    aiTagStopRef.current = false;
+    setAiTag({ ...current, phase: "run", stopped: false });
     setBusy(true);
     setOrganizeAction("ai");
-    setStatus(
-      `AI 正在看 ${assetIds.length + paths.length} 张素材（入库 ${assetIds.length} · 链接 ${paths.length}）…`,
-    );
+    const skip = readHiddenSubjectFolders();
+    let stopped = false;
+    for (const item of current.items) {
+      if (aiTagStopRef.current) {
+        stopped = true;
+        break;
+      }
+      patchAiTag(item.key, { state: "run", error: undefined });
+      try {
+        const result = await invoke<OrganizeResult>("organize_subjects_ai", {
+          assetIds: item.assetId ? [item.assetId] : [],
+          paths: item.path ? [item.path] : [],
+          skip,
+          taxonomy: aiTagTaxonomy(folders, folderLayout),
+        });
+        const tags = result.categories ?? [];
+        patchAiTag(item.key, {
+          state: tags.length ? "ok" : "empty",
+          tags,
+        });
+        console.info("[inspirex]", {
+          event: "ai_tag_item",
+          key: item.key,
+          run_id: result.runId,
+          tags,
+        });
+      } catch (error) {
+        patchAiTag(item.key, { state: "fail", error: String(error) });
+        console.warn("[inspirex]", { event: "ai_tag_item_fail", key: item.key, err: String(error) });
+      }
+    }
     try {
-      const result = await invoke<OrganizeResult>("organize_subjects_ai", {
-        assetIds,
-        paths,
-        skip: readHiddenSubjectFolders(),
-      });
       await applyOrganizeList();
-      const names = result.categories ?? [];
-      console.info("[inspirex]", {
-        event: "organize_ai_done",
-        run_id: result.runId,
-        scanned: result.scanned,
-        tagged: result.tagged,
-        ai_used: result.aiUsed ?? 0,
-        categories: names,
-      });
-      setLibSelected(new Set());
-      setBrowseSelected(new Set());
-      setStatus(
-        names.length
-          ? `已打标 ${result.tagged} 张，写入分类 ${names.join("、")} · run_id=${result.runId}`
-          : `已打标 ${result.tagged} 张 · 看图 ${result.aiUsed ?? 0} 张 · run_id=${result.runId}`,
+    } catch (error) {
+      console.warn("[inspirex]", { event: "ai_tag_refresh_fail", err: String(error) });
+    }
+    setAiTag((session) => (session ? { ...session, phase: "done", stopped } : session));
+    setLibSelected(new Set());
+    setBrowseSelected(new Set());
+    setOrganizeAction("");
+    setBusy(false);
+  }, [aiTag, folders, folderLayout]);
+
+  const toggleAiTag = (key: string, tag: string) => {
+    setAiTag((current) => {
+      if (!current || current.phase !== "done") return current;
+      return {
+        ...current,
+        items: current.items.map((item) => {
+          if (item.key !== key) return item;
+          const dropped = item.dropped ?? [];
+          return {
+            ...item,
+            dropped: dropped.includes(tag) ? dropped.filter((name) => name !== tag) : [...dropped, tag],
+          };
+        }),
+      };
+    });
+  };
+
+  const confirmAiTag = async () => {
+    const session = aiTag;
+    if (!session || session.phase !== "done") return;
+    const changes = session.items.filter((item) => item.state === "ok" && (item.dropped?.length ?? 0) > 0);
+    if (changes.length === 0) {
+      setAiTag(null);
+      return;
+    }
+    setBusy(true);
+    try {
+      const folds = await invoke<Folder[]>("list_folders");
+      const roots = folds.filter((folder) => !folder.parentId);
+      let removed = 0;
+      for (const item of changes) {
+        for (const tag of item.dropped) {
+          const folder = roots.find((entry) => entry.name === tag);
+          if (!folder) continue;
+          await invoke("remove_from_folder", {
+            folderId: folder.id,
+            assetIds: item.assetId ? [item.assetId] : [],
+            paths: item.path ? [item.path] : [],
+          });
+          removed += 1;
+        }
+        if (item.assetId) {
+          const asset = assets.find((entry) => entry.id === item.assetId);
+          if (asset) {
+            const next = asset.tags.filter(
+              (name) =>
+                !item.dropped.includes(name) &&
+                !item.dropped.some((tag) => name === `整理/AI标/${tag}`),
+            );
+            await invoke("set_asset_tags", { assetId: item.assetId, tags: next });
+          }
+        }
+      }
+      const after = await invoke<Folder[]>("list_folders");
+      const emptied = after.filter(
+        (folder) =>
+          !folder.parentId &&
+          (folder.itemCount ?? 0) === 0 &&
+          changes.some((item) => item.dropped.includes(folder.name)),
       );
-    } catch (e) {
-      setStatus(`AI打标失败: ${e}`);
+      if (emptied.length > 0) {
+        setFolderLayout((prev) => {
+          let next = prev;
+          for (const folder of emptied) next = withFolderSidebarVisible(next, folder.id, false);
+          writeFolderLayout(next);
+          return next;
+        });
+      }
+      await applyOrganizeList();
+      setAiTag(null);
+      setStatus(removed > 0 ? `已去掉 ${removed} 个标签` : "标签已保留");
+    } catch (error) {
+      setStatus(`确认标签失败: ${error}`);
     } finally {
-      setOrganizeAction("");
       setBusy(false);
     }
-  }, [assets, browseSelected, categorizedIds, categorizedPaths, info?.libraryPath, libSelected, organizeLinked, selected]);
+  };
 
   const loadOrganize = useCallback(async () => {
     setBusy(true);
@@ -3329,30 +4449,38 @@ export default function App() {
     }
   };
 
-  const onDeleteFolder = async (f: Folder, e: MouseEvent) => {
+  const hideLibraryFolder = (f: Folder, e: MouseEvent) => {
     e.stopPropagation();
-    const ok = window.confirm(
-      `删除分类「${f.name}」？\n仅解除虚拟索引，不会删除原文件。`,
-    );
-    if (!ok) return;
-    try {
-      const [unlinked, deleted] = await invoke<[number, number]>("delete_folder", {
-        folderId: f.id,
-      });
-      if (folderId === f.id) setFolderId(null);
-      if (viewFolderId === f.id) {
-        setViewFolderId(null);
-        setFolderAssets([]);
-        setFolderMedia([]);
-      }
-      writeHiddenSubjectFolders([...readHiddenSubjectFolders(), f.name]);
-      await refreshFolders();
-      if (mode === "library" && !viewFolderId) await refreshLibrary();
-      if (inCreated) await refreshCreatedResults();
-      setStatus(`已从灵犀删除分类 · 解除索引 ${unlinked} · 删除记录 ${deleted}（来源文件未动）`);
-    } catch (err) {
-      setStatus(`删除分类失败: ${err}`);
+    e.preventDefault();
+    setFolderLayout((prev) => {
+      const next = withFolderSidebarVisible(prev, f.id, false);
+      writeFolderLayout(next);
+      return next;
+    });
+    if (folderId === f.id) setFolderId(null);
+    if (viewFolderId === f.id) {
+      setViewFolderId(null);
+      setFolderAssets([]);
+      setFolderMedia([]);
     }
+    console.info("[inspirex]", { event: "folder_hide", folder_id: f.id, name: f.name });
+    setStatus(`已从侧栏隐藏「${f.name}」（分类仍在，来源文件未动）`);
+  };
+
+  const restoreHiddenLibraryFolders = () => {
+    const hidden = folders.filter((folder) => folderLayout[folder.id]?.showInLibrary === false);
+    if (hidden.length === 0) return;
+    setFolderLayout((prev) => {
+      let next = prev;
+      for (const folder of hidden) next = withFolderSidebarVisible(next, folder.id, true);
+      writeFolderLayout(next);
+      return next;
+    });
+    console.info("[inspirex]", {
+      event: "folder_unhide",
+      count: hidden.length,
+    });
+    setStatus(`已恢复 ${hidden.length} 个隐藏分类`);
   };
 
   const openVirtualFolder = (id: string) => {
@@ -4268,8 +5396,26 @@ export default function App() {
           ).length;
         return `整理 · 未分类 · ${n} 张（全部素材；未勾选时 AI 打标处理这一整批）`;
       }
+      if (organizeDim === "主体") {
+        const scope = organizeBucket
+          ? subjectBranchLabels(
+              organizeBucket,
+              aiSubjects.map((group) => [group.label, group.assetIds.length + group.paths.length]),
+              folders,
+              folderLayout,
+            )
+          : null;
+        const groups = scope ? aiSubjects.filter((group) => scope.has(group.label)) : aiSubjects;
+        const seen = new Set<string>();
+        for (const group of groups) {
+          for (const id of group.assetIds) seen.add(`asset:${id}`);
+          for (const path of group.paths) seen.add(`path:${path}`);
+        }
+        const focus = organizeBucket ? `主体 · ${organizeBucket}` : "主体";
+        return `整理 · ${focus} · ${seen.size} 张（AI 打标，不移动原文件）`;
+      }
       const focus = organizeBucket ? `${organizeDim} · ${organizeBucket}` : organizeDim;
-      return `整理 · ${focus} · 入库 ${assets.length}（主体 / 来源 / 媒体类型，以及格式 / 画幅 / 形态 / 色系；不移动原文件）`;
+      return `整理 · ${focus} · 入库 ${assets.length}（来源 / 媒体类型，以及格式 / 画幅 / 形态 / 色系；不移动原文件）`;
     }
     if (mode === "generate" && generateView === "created") {
       return `AI作品集 · 入库 ${assets.length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
@@ -4337,6 +5483,8 @@ export default function App() {
     organizeDim,
     organizeBucket,
     organizeInbox,
+    aiSubjects,
+    folderLayout,
     categorizedIds,
     categorizedPaths,
     organizeLinked,
@@ -4369,6 +5517,15 @@ export default function App() {
   }, [sidebarModule, pullSubjectFolders]);
   const organizeSidebar = useMemo(() => {
     return ORGANIZE_DIMS.map((dim) => {
+      if (dim === "主体") {
+        const seen = new Set<string>();
+        const buckets = aiSubjects.map((group) => {
+          for (const id of group.assetIds) seen.add(`asset:${id}`);
+          for (const path of group.paths) seen.add(`path:${path}`);
+          return [group.label, group.assetIds.length + group.paths.length] as [string, number];
+        });
+        return { dim, buckets, total: seen.size };
+      }
       const counts = new Map<string, number>();
       for (const asset of assets) {
         const label = asset.tags
@@ -4383,7 +5540,7 @@ export default function App() {
       const total = buckets.reduce((sum, [, n]) => sum + n, 0);
       return { dim, buckets, total };
     });
-  }, [assets]);
+  }, [aiSubjects, assets]);
   const libraryModuleHref =
     currentModule === "library" ? routeHref : lastLibraryHref || PATHS.library;
   const generateModuleHref = toHref({
@@ -4548,11 +5705,38 @@ export default function App() {
     (item) =>
       item.kind === "image" && !categorizedPaths.has(item.path) && !inboxAssetPaths.has(item.path),
   );
-  const organizeVisibleIds = organizeInbox
-    ? [...inboxAssets.map((a) => a.id), ...inboxLinked.map((item) => `path:${item.path}`)]
-    : organizeGroups(assets, organizeDim, organizeBucket)
-        .flatMap((group) => group.items)
-        .map((a) => a.id);
+  const showingAiSubject = !organizeInbox && organizeDim === "主体";
+  const subjectScope = organizeBucket
+    ? subjectBranchLabels(
+        organizeBucket,
+        aiSubjects.map((group) => [group.label, group.assetIds.length + group.paths.length]),
+        folders,
+        folderLayout,
+      )
+    : null;
+  const subjectGroups = subjectScope
+    ? aiSubjects.filter((group) => subjectScope.has(group.label))
+    : aiSubjects;
+  const subjectAssetIds = new Set(subjectGroups.flatMap((group) => group.assetIds));
+  const subjectPaths = new Set(subjectGroups.flatMap((group) => group.paths));
+  const subjectAssets = assets.filter((asset) => subjectAssetIds.has(asset.id));
+  const linkedByPath = new Map(organizeLinked.map((item) => [item.path, item]));
+  const subjectLinked = [...subjectPaths].map(
+    (path) =>
+      linkedByPath.get(path) ?? {
+        path,
+        name: fileBase(path),
+        kind: "image" as const,
+      },
+  );
+  const boardAssets = showingAiSubject ? subjectAssets : inboxAssets;
+  const boardLinked = showingAiSubject ? subjectLinked : inboxLinked;
+  const organizeVisibleIds =
+    organizeInbox || showingAiSubject
+      ? [...boardAssets.map((a) => a.id), ...boardLinked.map((item) => `path:${item.path}`)]
+      : organizeGroups(assets, organizeDim, organizeBucket)
+          .flatMap((group) => group.items)
+          .map((a) => a.id);
   const gridThumbSide = thumbSideForScale(gridScale);
   const selecting =
     currentModule === "library" && (browseSelected.size > 0 || libSelected.size > 0);
@@ -4594,6 +5778,18 @@ export default function App() {
                 setOrganizeBucket(null);
                 toggleNav(`org-${group.dim}`);
               }}
+              actions={
+                group.dim === "主体" ? (
+                  <button
+                    type="button"
+                    className="linkish"
+                    title="用上级关系整理分类树，并选择是否出现在素材库"
+                    onClick={() => setFolderLayoutOpen(true)}
+                  >
+                    管理
+                  </button>
+                ) : undefined
+              }
             >
               <button
                 type="button"
@@ -4607,21 +5803,39 @@ export default function App() {
                 全部
                 <span className="nav-count">{group.total}</span>
               </button>
-              {group.buckets.map(([label, count]) => (
+              {(group.dim === "主体"
+                ? subjectNavRows(group.buckets, folders, folderLayout, subjectFolded)
+                : group.buckets.map(([label, count]) => ({ label, count, depth: 0, hasChildren: false }))
+              ).map((row) => (
                 <button
-                  key={label}
+                  key={row.label}
                   type="button"
-                  className={`nav-item ${
-                    !organizeInbox && organizeDim === group.dim && organizeBucket === label ? "active" : ""
+                  className={`nav-item${row.depth || row.hasChildren ? " nav-item-tree" : ""} ${
+                    !organizeInbox && organizeDim === group.dim && organizeBucket === row.label ? "active" : ""
                   }`}
+                  style={row.depth ? { paddingLeft: 12 + row.depth * 14 } : undefined}
                   onClick={() => {
                     setOrganizeInbox(false);
                     setOrganizeDim(group.dim);
-                    setOrganizeBucket(label);
+                    setOrganizeBucket(row.label);
                   }}
                 >
-                  {label}
-                  <span className="nav-count">{count}</span>
+                  {row.hasChildren ? (
+                    <span
+                      className={`nav-chevron nav-chevron-hit${subjectFolded[row.label] ? "" : " open"}`}
+                      role="button"
+                      aria-label={subjectFolded[row.label] ? `展开${row.label}` : `折叠${row.label}`}
+                      aria-expanded={!subjectFolded[row.label]}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        toggleSubjectFold(row.label);
+                      }}
+                    />
+                  ) : row.depth ? (
+                    <span className="nav-chevron-hit" aria-hidden />
+                  ) : null}
+                  <span className="nav-item-label">{row.label}</span>
+                  <span className="nav-count">{row.count}</span>
                 </button>
               ))}
             </NavSection>
@@ -4690,20 +5904,35 @@ export default function App() {
           open={!!navOpen.folder}
           onToggle={() => toggleNav("folder")}
           actions={
-            <button
-              type="button"
-              className="linkish"
-              title="在灵犀中新建分类（不在来源磁盘上建目录）"
-              onClick={onCreateFolder}
-            >
-              +
-            </button>
+            <>
+              {folders.some((folder) => folderLayout[folder.id]?.showInLibrary === false) ? (
+                <button
+                  type="button"
+                  className="linkish linkish-sm"
+                  title="恢复已从侧栏隐藏的分类"
+                  onClick={restoreHiddenLibraryFolders}
+                >
+                  恢复
+                  {folders.filter((folder) => folderLayout[folder.id]?.showInLibrary === false).length}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="linkish"
+                title="在灵犀中新建分类（不在来源磁盘上建目录）"
+                onClick={onCreateFolder}
+              >
+                +
+              </button>
+            </>
           }
         >
         {folders.length === 0 ? (
           <div className="nav-hint">记在灵犀里，不会改动外置卷 / 本地库 / 中转站</div>
+        ) : libraryFolderRows(folders, folderLayout).length === 0 ? (
+          <div className="nav-hint">分类都已隐藏，点「恢复」可重新显示</div>
         ) : null}
-        {folders.map((f) => (
+        {libraryFolderRows(folders, folderLayout).map(({ folder: f, depth }) => (
           <div
             key={f.id}
             className={`nav-row ${viewFolderId === f.id ? "active" : ""}`}
@@ -4711,9 +5940,10 @@ export default function App() {
             <a
               className="nav-item"
               href={folderPath(f.id)}
+              style={depth ? { paddingLeft: 12 + depth * 14 } : undefined}
               onClick={(e) => spaNav(e, () => openVirtualFolder(f.id))}
             >
-              {f.parentId ? `└ ${f.name}` : f.name}
+              {f.name}
               {f.itemCount ? (
                 <span className="nav-count">{f.itemCount}</span>
               ) : null}
@@ -4730,9 +5960,9 @@ export default function App() {
             <button
               type="button"
               className="nav-del"
-              title="删除灵犀分类（不删来源文件）"
-              aria-label={`删除 ${f.name}`}
-              onClick={(e) => onDeleteFolder(f, e)}
+              title="从侧栏隐藏分类（不删除分类，也不删来源文件）"
+              aria-label={`隐藏 ${f.name}`}
+              onClick={(e) => hideLibraryFolder(f, e)}
             >
               ×
             </button>
@@ -5505,7 +6735,7 @@ export default function App() {
               <button type="button" className="primary" onClick={() => void refreshOrganize()} disabled={busy}>
                 {organizeAction === "rules" ? "整理中…" : "批量整理"}
               </button>
-              <button type="button" onClick={() => void organizeWithAi()} disabled={busy}>
+              <button type="button" onClick={openAiTag} disabled={busy || aiTag?.phase === "run"}>
                 {organizeAction === "ai" ? "打标中…" : "AI打标"}
               </button>
             </div>
@@ -6060,15 +7290,24 @@ export default function App() {
           </section>
         ) : mode === "organize" ? (
           <section className="organize-board">
-            {organizeInbox ? (
-              inboxAssets.length + inboxLinked.length === 0 ? (
+            {organizeInbox || showingAiSubject ? (
+              boardAssets.length + boardLinked.length === 0 ? (
                 <div className="empty">
-                  <p>{assets.length === 0 && organizeLinked.length === 0 ? "还没有可打标的图片。" : "未分类的图片都已写入分类。"}</p>
-                  <p className="hint">这里包含入库图片和各来源链接图。未勾选时，AI 打标会处理这一整批，而不是只看当前分组。</p>
+                  {organizeInbox ? (
+                    <>
+                      <p>{assets.length === 0 && organizeLinked.length === 0 ? "还没有可打标的图片。" : "未分类的图片都已写入分类。"}</p>
+                      <p className="hint">这里包含入库图片和各来源链接图。未勾选时，AI 打标会处理这一整批，而不是只看当前分组。</p>
+                    </>
+                  ) : (
+                    <>
+                      <p>{organizeBucket ? `「${organizeBucket}」里还没有图片。` : "还没有 AI 打标结果。"}</p>
+                      <p className="hint">勾选图片后点 AI 打标，确认写入的标签会列在「主体」下。</p>
+                    </>
+                  )}
                 </div>
               ) : (
                 <div className="grid">
-                  {inboxAssets.map((a) => (
+                  {boardAssets.map((a) => (
                     <div
                       key={a.id}
                       className={`card ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
@@ -6116,7 +7355,7 @@ export default function App() {
                       </button>
                     </div>
                   ))}
-                  {inboxLinked.map((item) => (
+                  {boardLinked.map((item) => (
                     <div
                       key={item.path}
                       className={`card ${picked?.path === item.path ? "card-active" : ""} ${browseSelected.has(item.path) ? "card-selected" : ""}`}
@@ -7431,6 +8670,36 @@ export default function App() {
             </button>
           </div>
         </aside>
+      ) : null}
+      {folderLayoutOpen ? (
+        <FolderLayoutDialog
+          folders={folders}
+          layout={folderLayout}
+          onClose={() => setFolderLayoutOpen(false)}
+          onSave={(next) => {
+            writeFolderLayout(next);
+            setFolderLayout(next);
+            setFolderLayoutOpen(false);
+            setStatus("已保存分类分级");
+          }}
+          onChanged={async () => {
+            await applyOrganizeList();
+          }}
+        />
+      ) : null}
+      {aiTag ? (
+        <AiTagDialog
+          session={aiTag}
+          saving={busy && aiTag.phase === "done"}
+          onCancel={() => setAiTag(null)}
+          onStart={() => void runAiTag()}
+          onStop={() => {
+            aiTagStopRef.current = true;
+          }}
+          onClose={() => setAiTag(null)}
+          onToggleTag={toggleAiTag}
+          onConfirm={() => void confirmAiTag()}
+        />
       ) : null}
       {folderFilterDraft ? (
         <LinkedFolderFilterDialog

@@ -8,7 +8,7 @@ use crate::models::{
     IngestImportRequest, LibraryInfo, MinedPrompt, PromptCategory, PromptPreset, SearchQuery,
     Source, Tag, UpdateAssetMeta, UpdatePromptPreset,
 };
-use crate::rpc::{self, FolderContents};
+use crate::rpc::{self, FolderContents, TaxonomyArg};
 use std::sync::Arc;
 use tauri::State;
 
@@ -115,12 +115,15 @@ pub fn organize_subjects_ai(
     asset_ids: Option<Vec<String>>,
     paths: Option<Vec<String>>,
     skip: Option<Vec<String>>,
+    taxonomy: Option<Vec<TaxonomyArg>>,
 ) -> Result<crate::organize::OrganizeResult, String> {
+    let catalog = rpc::taxonomy_from_args(taxonomy);
     rpc::organize_subjects_ai(
         &state,
         asset_ids.as_deref(),
         paths.as_deref(),
         skip.as_deref().unwrap_or(&[]),
+        &catalog,
     )
 }
 

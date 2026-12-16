@@ -349,6 +349,7 @@ pub fn organize_subjects_ai(
     asset_ids: Option<&[String]>,
     paths: Option<&[String]>,
     skip_folders: &[String],
+    catalog: &[crate::promptmine::TagNode],
 ) -> Result<OrganizeResult, String> {
     let assets_empty = asset_ids.map(|ids| ids.is_empty()).unwrap_or(false);
     let paths_empty = paths.map(|ids| ids.is_empty()).unwrap_or(true);
@@ -390,7 +391,7 @@ pub fn organize_subjects_ai(
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for asset in &images {
         let abs = state.library_path.join(&asset.stored_path);
-        match crate::promptmine::tag_image_subjects(state, &abs) {
+        match crate::promptmine::tag_image_subjects(state, &abs, catalog) {
             Ok(Some(labels)) => {
                 ai_used += 1;
                 db::apply_ai_content_tags(&conn, &asset.id, &labels).map_err(|e| e.to_string())?;
@@ -426,7 +427,7 @@ pub fn organize_subjects_ai(
     let path_list = paths.unwrap_or(&[]);
     for path in path_list {
         let abs = std::path::PathBuf::from(path);
-        match crate::promptmine::tag_image_subjects(state, &abs) {
+        match crate::promptmine::tag_image_subjects(state, &abs, catalog) {
             Ok(Some(labels)) => {
                 ai_used += 1;
                 if !labels.is_empty() {
@@ -1238,7 +1239,7 @@ mod tests {
     fn organize_subjects_ai_needs_text_model() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_test(dir.path().join("Library"));
-        let err = organize_subjects_ai(&state, None, None, &[]).unwrap_err();
+        let err = organize_subjects_ai(&state, None, None, &[], &[]).unwrap_err();
         assert!(err.contains("图片识别"), "{err}");
     }
 
@@ -1246,7 +1247,7 @@ mod tests {
     fn organize_subjects_ai_rejects_empty_selection() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_test(dir.path().join("Library"));
-        let err = organize_subjects_ai(&state, Some(&[]), None, &[]).unwrap_err();
+        let err = organize_subjects_ai(&state, Some(&[]), None, &[], &[]).unwrap_err();
         assert!(err.contains("没有可打标"), "{err}");
     }
 

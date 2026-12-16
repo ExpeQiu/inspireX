@@ -24,6 +24,34 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+#[derive(Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TaxonomyArg {
+    pub name: String,
+    pub parent: Option<String>,
+}
+
+pub fn taxonomy_from_args(rows: Option<Vec<TaxonomyArg>>) -> Vec<crate::promptmine::TagNode> {
+    rows.unwrap_or_default()
+        .into_iter()
+        .map(|row| crate::promptmine::TagNode {
+            name: row.name,
+            parent: row.parent.filter(|parent| !parent.trim().is_empty()),
+        })
+        .collect()
+}
+
+fn taxonomy_nodes(value: Option<&Value>) -> Result<Vec<crate::promptmine::TagNode>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<TaxonomyArg> = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    Ok(taxonomy_from_args(Some(rows)))
+}
+
 #[derive(serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderContents {
@@ -588,8 +616,9 @@ pub fn organize_subjects_ai(
     asset_ids: Option<&[String]>,
     paths: Option<&[String]>,
     skip: &[String],
+    catalog: &[crate::promptmine::TagNode],
 ) -> Result<crate::organize::OrganizeResult, String> {
-    crate::organize::organize_subjects_ai(state, asset_ids, paths, skip)
+    crate::organize::organize_subjects_ai(state, asset_ids, paths, skip, catalog)
 }
 
 pub fn list_categorized_asset_ids(state: &AppState) -> Result<Vec<String>, String> {
@@ -1398,11 +1427,13 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
                 }
                 _ => Vec::new(),
             };
+            let catalog = taxonomy_nodes(args.get("taxonomy"))?;
             json_ok(organize_subjects_ai(
                 state,
                 asset_ids.as_deref(),
                 paths.as_deref(),
                 &skip,
+                &catalog,
             )?)
         }
         "list_categorized_paths" => json_ok(list_categorized_paths(state)?),
