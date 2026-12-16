@@ -48,6 +48,8 @@ pub struct Tag {
 #[serde(rename_all = "camelCase")]
 pub struct LibraryInfo {
     pub library_path: String,
+    #[serde(default)]
+    pub thumb_root: String,
     pub ai_mock_mode: bool,
     pub asset_count: i64,
     pub ingest_port: u16,
@@ -266,4 +268,18 @@ pub struct MinedPrompt {
     pub name: String,
     pub body: String,
     pub provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectArchive {
+    pub id: String,
+    pub url: String,
+    /// image | video | page
+    pub kind: String,
+    pub imported: i64,
+    pub skipped: i64,
+    pub error: Option<String>,
+    pub run_id: Option<String>,
+    pub created_at: String,
 }

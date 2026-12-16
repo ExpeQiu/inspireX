@@ -15,6 +15,7 @@ ok() { echo "OK: $*"; }
 [[ -f ADR/006-browser-primary-ui.md ]] || fail "缺少 ADR-006"
 [[ -f ADR/007-cli-standard.md ]] || fail "缺少 ADR-007"
 [[ -f ADR/008-vprompt-sync.md ]] || fail "缺少 ADR-008"
+[[ -f ADR/009-thumb-sidecar.md ]] || fail "缺少 ADR-009"
 [[ -f src-tauri/Cargo.toml ]] || fail "缺少 src-tauri"
 [[ -f cli/pyproject.toml ]] || fail "缺少 cli/pyproject.toml"
 [[ -f cli/SKILL.md ]] || fail "缺少 cli/SKILL.md"
@@ -84,6 +85,9 @@ PY
   cargo test --quiet plugin_watch_create_and_rust_does_not_crawl -- --nocapture --test-threads=1
   cargo test --quiet pinterest_url_coerces_to_plugin_watch -- --nocapture --test-threads=1
   cargo test --quiet pinterest_host_is_login_wall -- --nocapture --test-threads=1
+  cargo test --quiet collect_page_then_skip_duplicate -- --nocapture --test-threads=1
+  cargo test --quiet collect_respects_robots_disallow -- --nocapture --test-threads=1
+  cargo test --quiet collect_direct_video_url -- --nocapture --test-threads=1
   cargo test --quiet mock_single_and_batch -- --nocapture --test-threads=1
 )
 ok "mock import / rss / imagegen"

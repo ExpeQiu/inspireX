@@ -58,6 +58,8 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
   const [video, setVideo] = useState<Draft>(emptyDraft);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  const [thumbRoot, setThumbRoot] = useState("/Volumes/Lexar/Inspirex");
+  const [thumbStatus, setThumbStatus] = useState("");
 
   const drafts: Record<Kind, Draft> = { text, image, video };
   const setters: Record<Kind, (d: Draft) => void> = {
@@ -68,6 +70,11 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
 
   useEffect(() => {
     let cancelled = false;
+    invoke<{ thumbRoot?: string }>("get_library_info")
+      .then((info) => {
+        if (!cancelled && info.thumbRoot) setThumbRoot(info.thumbRoot);
+      })
+      .catch(() => {});
     invoke<AiServicesView>("get_ai_settings")
       .then((got) => {
         if (cancelled) return;
@@ -127,9 +134,37 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
     }
   };
 
+  const saveThumb = async () => {
+    setBusy(true);
+    setThumbStatus("保存中…");
+    try {
+      const saved = await invoke<string>("set_thumb_root", { path: thumbRoot.trim() });
+      setThumbRoot(saved);
+      setThumbStatus("已保存。新的缩略图写入该目录，原素材不改。");
+    } catch (e) {
+      setThumbStatus(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <section className="panel">
       <div className="settings-grid">
+        <div className="form-card settings-card">
+          <h3>缩略图</h3>
+          <p className="hint">网格预加载、色系和标签都使用这里的缩略图，不修改原素材。</p>
+          <label className="tag-label">
+            存放目录
+            <input value={thumbRoot} onChange={(e) => setThumbRoot(e.target.value)} />
+          </label>
+          <div className="form-actions">
+            <button type="button" disabled={busy} onClick={() => void saveThumb()}>
+              保存目录
+            </button>
+            {thumbStatus ? <span className="settings-status">{thumbStatus}</span> : null}
+          </div>
+        </div>
         {KINDS.map((k) => {
           const d = drafts[k.id];
           const v = view?.[k.id];

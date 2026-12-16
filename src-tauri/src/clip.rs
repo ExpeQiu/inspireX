@@ -134,12 +134,14 @@ impl ClipService {
         if resp_line.trim().is_empty() {
             return Err("clip_sidecar 无响应（进程可能已退出）".into());
         }
-        let resp: SidecarResp =
-            serde_json::from_str(resp_line.trim()).map_err(|e| format!("clip_sidecar_json: {e}"))?;
+        let resp: SidecarResp = serde_json::from_str(resp_line.trim())
+            .map_err(|e| format!("clip_sidecar_json: {e}"))?;
         if !resp.ok {
             return Err(resp.error.unwrap_or_else(|| "clip_sidecar failed".into()));
         }
-        let vector = resp.vector.ok_or_else(|| "clip_sidecar 缺 vector".to_string())?;
+        let vector = resp
+            .vector
+            .ok_or_else(|| "clip_sidecar 缺 vector".to_string())?;
         Ok(EmbedResult {
             vector,
             model: resp.model.unwrap_or_else(|| self.model_id.clone()),
@@ -186,9 +188,7 @@ impl ClipService {
             serde_json::from_str(line.trim()).map_err(|e| format!("clip ping json: {e}"))?;
         if !resp.ok {
             let _ = proc.child.kill();
-            return Err(resp
-                .error
-                .unwrap_or_else(|| "clip ping failed".into()));
+            return Err(resp.error.unwrap_or_else(|| "clip ping failed".into()));
         }
         log::info!(target: "inspirex", "clip_sidecar_ready model={}", self.model_id);
         Ok(proc)

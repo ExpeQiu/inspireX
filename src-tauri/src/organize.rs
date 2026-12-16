@@ -1,0 +1,814 @@
+//! 入库图片的多维自动归类。标签前缀 `整理/`，重跑只替换这一组，保留手工标签。
+//! 不移动、不复制原文件。
+
+use crate::db;
+use crate::library::AppState;
+use crate::models::Asset;
+use crate::pipeline::{cosine_similarity, parse_hex_color, MOCK_MODEL};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub const TAG_PREFIX: &str = "整理/";
+pub const DIM_SUBJECT: &str = "主体";
+pub const DIM_SOURCE: &str = "来源";
+pub const DIM_MEDIA: &str = "媒体类型";
+pub const DIM_FORMAT: &str = "格式";
+pub const DIM_ASPECT: &str = "画幅";
+pub const DIM_FORM: &str = "形态";
+pub const DIM_PALETTE: &str = "色系";
+
+const SUBJECT_MIN_SCORE: f32 = 0.22;
+
+/// (中文标签, CLIP 英文提示, 文件名/笔记关键词)
+const SUBJECTS: &[(&str, &str, &[&str])] = &[
+    (
+        "人",
+        "a photo of a person",
+        &["人像", "自拍", "人物", "人脸", "person", "people", "portrait", "selfie", "face"],
+    ),
+    (
+        "汽车",
+        "a photo of a car",
+        &[
+            "汽车", "跑车", "跑車", "概念车", "车辆", "轿车", "赛车", "法拉利", "car", "cars",
+            "vehicle", "automobile", "f1",
+        ],
+    ),
+    (
+        "动物",
+        "a photo of an animal",
+        &["动物", "猫", "狗", "鸟", "animal", "cat", "dog", "bird"],
+    ),
+    (
+        "建筑",
+        "a photo of a building",
+        &["建筑", "大楼", "房子", "building", "architecture"],
+    ),
+    (
+        "风景",
+        "a photo of a landscape",
+        &["风景", "山水", "landscape", "scenery"],
+    ),
+    (
+        "食物",
+        "a photo of food",
+        &["食物", "美食", "food", "meal"],
+    ),
+    (
+        "植物",
+        "a photo of a plant",
+        &["植物", "花朵", "树木", "plant", "flower", "tree"],
+    ),
+    (
+        "文字",
+        "a photo of text or a document",
+        &["文字", "文档", "document", "typography"],
+    ),
+    (
+        "物品",
+        "a photo of an object",
+        &["静物", "物品", "object", "product"],
+    ),
+];
+
+const SCREEN_PX: &[(i64, i64)] = &[
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+    (1280, 720),
+    (1366, 768),
+    (1440, 900),
+    (1280, 800),
+    (2560, 1600),
+    (2880, 1800),
+    (1512, 982),
+    (1728, 1117),
+    (3024, 1964),
+    (1170, 2532),
+    (1290, 2796),
+    (1080, 1920),
+    (1179, 2556),
+    (1125, 2436),
+    (828, 1792),
+    (750, 1334),
+];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeBucket {
+    pub dimension: String,
+    pub label: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeResult {
+    pub run_id: String,
+    pub scanned: i64,
+    pub tagged: i64,
+    pub buckets: Vec<OrganizeBucket>,
+    /// 关键词和 CLIP 都无法判断时，实际看图的张数。
+    pub ai_used: i64,
+}
+
+/// 返回 (维度, 标签)。主体先按文件名/笔记；画面识别在 `organize_library` 里补。
+pub fn classify(
+    filename: &str,
+    mime: Option<&str>,
+    width: Option<i64>,
+    height: Option<i64>,
+    dominant_color: Option<&str>,
+    source_kind: &str,
+    notes: Option<&str>,
+) -> Vec<(&'static str, &'static str)> {
+    let format = format_label(filename, mime);
+    let mut out = vec![
+        (DIM_SUBJECT, subject_from_text(filename, notes)),
+        (DIM_SOURCE, source_label(source_kind)),
+        (
+            DIM_MEDIA,
+            media_type_label(filename, format, width, height),
+        ),
+        (DIM_FORMAT, format),
+    ];
+    if let (Some(w), Some(h)) = (width, height) {
+        if let Some(aspect) = aspect_label(w, h) {
+            out.push((DIM_ASPECT, aspect));
+        }
+    }
+    out.push((DIM_FORM, form_label(filename, format, width, height)));
+    if let Some(hex) = dominant_color {
+        if let Some(palette) = palette_label(hex) {
+            out.push((DIM_PALETTE, palette));
+        }
+    }
+    out
+}
+
+pub fn organize_library(state: &AppState) -> Result<OrganizeResult, String> {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let mut conn = state.open_db().map_err(|e| e.to_string())?;
+    let assets = db::list_assets(&conn, None, 8000).map_err(|e| e.to_string())?;
+    let scanned = assets.len() as i64;
+    log::info!(
+        target: "inspirex",
+        "organize_start run_id={} scanned={}",
+        run_id,
+        scanned
+    );
+    let probes = subject_probes(state);
+    let mut planned: Vec<(String, Vec<(String, String)>)> = Vec::with_capacity(assets.len());
+    let mut via_clip = 0i64;
+    let mut via_ai = 0i64;
+    for asset in &assets {
+        let mut labels: Vec<(String, String)> = classify(
+            &asset.filename,
+            asset.mime.as_deref(),
+            asset.width,
+            asset.height,
+            asset.dominant_color.as_deref(),
+            &asset.source_kind,
+            asset.notes.as_deref(),
+        )
+        .into_iter()
+        .map(|(dim, label)| (dim.to_string(), label.to_string()))
+        .collect();
+        let unknown = labels
+            .iter()
+            .any(|(dim, label)| dim == DIM_SUBJECT && label == "未识别");
+        if unknown {
+            if let Some(hit) = clip_subject(state, &conn, asset, &probes) {
+                labels.retain(|(dim, _)| dim != DIM_SUBJECT);
+                labels.push((DIM_SUBJECT.to_string(), hit.to_string()));
+                via_clip += 1;
+            } else if via_ai < 40 {
+                let abs = state.library_path.join(&asset.stored_path);
+                match crate::promptmine::assist_classify(state, &abs) {
+                    Ok(Some(guess)) => {
+                        via_ai += 1;
+                        apply_ai_guess(&mut labels, &guess);
+                    }
+                    Ok(None) => {}
+                    Err(err) => log::warn!(
+                        target: "inspirex",
+                        "organize_ai_fail asset_id={} err={}",
+                        asset.id,
+                        err
+                    ),
+                }
+            }
+        }
+        planned.push((asset.id.clone(), labels));
+    }
+    let mut counts: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for (asset_id, labels) in &planned {
+        let names: Vec<String> = labels
+            .iter()
+            .map(|(dim, label)| format!("{TAG_PREFIX}{dim}/{label}"))
+            .collect();
+        db::replace_prefixed_tags(&tx, asset_id, TAG_PREFIX, &names).map_err(|e| e.to_string())?;
+        for (dim, label) in labels {
+            *counts.entry((dim.clone(), label.clone())).or_insert(0) += 1;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    let buckets = bucket_list(counts);
+    log::info!(
+        target: "inspirex",
+        "organize_done run_id={} scanned={} tagged={} buckets={} subject_clip={} subject_ai={}",
+        run_id,
+        scanned,
+        scanned,
+        buckets.len(),
+        via_clip,
+        via_ai
+    );
+    Ok(OrganizeResult {
+        run_id,
+        scanned,
+        tagged: scanned,
+        buckets,
+        ai_used: via_ai,
+    })
+}
+
+fn apply_ai_guess(labels: &mut Vec<(String, String)>, guess: &crate::promptmine::AssistGuess) {
+    if guess.subject != "未识别" {
+        labels.retain(|(dim, _)| dim != DIM_SUBJECT);
+        labels.push((DIM_SUBJECT.to_string(), guess.subject.clone()));
+    }
+    let specific = [
+        "自拍", "实况照片", "人像", "长曝光", "全景照片", "慢动作", "连拍快照", "截屏", "录屏", "动图",
+    ];
+    let current = labels
+        .iter()
+        .find(|(dim, _)| dim == DIM_MEDIA)
+        .map(|(_, label)| label.as_str());
+    let upgrade = match current {
+        Some("照片") => specific.contains(&guess.media.as_str()),
+        Some("视频") => guess.media == "录屏" || guess.media == "慢动作",
+        _ => false,
+    };
+    if upgrade {
+        labels.retain(|(dim, _)| dim != DIM_MEDIA);
+        labels.push((DIM_MEDIA.to_string(), guess.media.clone()));
+    }
+}
+
+fn bucket_list(counts: BTreeMap<(String, String), i64>) -> Vec<OrganizeBucket> {
+    let order = [
+        DIM_SUBJECT,
+        DIM_SOURCE,
+        DIM_MEDIA,
+        DIM_FORMAT,
+        DIM_ASPECT,
+        DIM_FORM,
+        DIM_PALETTE,
+    ];
+    let mut buckets: Vec<OrganizeBucket> = counts
+        .into_iter()
+        .map(|((dimension, label), count)| OrganizeBucket {
+            dimension,
+            label,
+            count,
+        })
+        .collect();
+    buckets.sort_by(|a, b| {
+        let ia = order.iter().position(|d| *d == a.dimension).unwrap_or(9);
+        let ib = order.iter().position(|d| *d == b.dimension).unwrap_or(9);
+        ia.cmp(&ib)
+            .then(b.count.cmp(&a.count))
+            .then(a.label.cmp(&b.label))
+    });
+    buckets
+}
+
+fn subject_probes(state: &AppState) -> Vec<(&'static str, Vec<f32>)> {
+    if state.clip.model_name() == MOCK_MODEL {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (label, prompt, _) in SUBJECTS {
+        match state.clip.embed_text(prompt) {
+            Ok(emb) => out.push((*label, emb.vector)),
+            Err(err) => {
+                log::warn!(
+                    target: "inspirex",
+                    "organize_subject_prompt_fail label={} err={}",
+                    label,
+                    err
+                );
+            }
+        }
+    }
+    out
+}
+
+fn clip_subject(
+    state: &AppState,
+    conn: &rusqlite::Connection,
+    asset: &Asset,
+    probes: &[(&'static str, Vec<f32>)],
+) -> Option<&'static str> {
+    if probes.is_empty() || state.clip.model_name() == MOCK_MODEL {
+        return None;
+    }
+    let vector = match db::get_embedding(conn, &asset.id).ok().flatten() {
+        Some((model, vector)) if model != MOCK_MODEL && !vector.is_empty() => vector,
+        _ => {
+            let abs = match asset.thumb_path.as_deref().filter(|s| !s.is_empty()) {
+                Some(tp) if tp.starts_with('/') => PathBuf::from(tp),
+                Some(tp) if state.library_path.join(tp).exists() => state.library_path.join(tp),
+                _ => {
+                    let stored = state.library_path.join(&asset.stored_path);
+                    match crate::thumb::ensure_image_thumb(&stored, &state.thumb_root(), 240) {
+                        Ok(thumb) => thumb,
+                        Err(err) => {
+                            log::info!(
+                                target: "inspirex",
+                                "organize_subject_skip asset_id={} err={}",
+                                asset.id,
+                                err
+                            );
+                            return None;
+                        }
+                    }
+                }
+            };
+            match state.clip.embed_image(&abs) {
+                Ok(emb) => emb.vector,
+                Err(err) => {
+                    log::info!(
+                        target: "inspirex",
+                        "organize_subject_skip asset_id={} err={}",
+                        asset.id,
+                        err
+                    );
+                    return None;
+                }
+            }
+        }
+    };
+    let mut best: Option<(&'static str, f32)> = None;
+    for (label, probe) in probes {
+        let score = cosine_similarity(&vector, probe);
+        if best.map(|(_, s)| score > s).unwrap_or(true) {
+            best = Some((*label, score));
+        }
+    }
+    best.filter(|(_, score)| *score >= SUBJECT_MIN_SCORE)
+        .map(|(label, _)| label)
+}
+
+fn subject_from_text(filename: &str, notes: Option<&str>) -> &'static str {
+    let raw = match notes {
+        Some(notes) if !notes.trim().is_empty() => format!("{filename} {notes}"),
+        _ => filename.to_string(),
+    };
+    let blob = decode_percent(&raw);
+    for (label, _, words) in SUBJECTS {
+        if words.iter().any(|word| contains_keyword(&blob, word)) {
+            return label;
+        }
+    }
+    "未识别"
+}
+
+fn decode_percent(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn contains_keyword(text: &str, word: &str) -> bool {
+    let text = text.to_lowercase();
+    let word = word.to_lowercase();
+    if word.chars().any(|c| !c.is_ascii_alphanumeric()) {
+        return text.contains(&word);
+    }
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == word)
+}
+
+fn source_label(kind: &str) -> &'static str {
+    match kind {
+        "ai" => "AI创作",
+        "collect" => "收藏",
+        "plugin" | "plugin_watch" => "插件",
+        "web" | "rss" | "html_page" | "url_list" => "订阅",
+        _ => "本地",
+    }
+}
+
+fn media_type_label(
+    filename: &str,
+    format: &'static str,
+    width: Option<i64>,
+    height: Option<i64>,
+) -> &'static str {
+    let name = filename.to_lowercase();
+    let video = format == "视频";
+    if video
+        && name_has_any(
+            &name,
+            &["录屏", "screen recording", "screencast", "screen-recording"],
+        )
+    {
+        return "录屏";
+    }
+    if video && name_has_any(&name, &["慢动作", "slowmo", "slo-mo", "slomo", "slow-motion"]) {
+        return "慢动作";
+    }
+    if video {
+        return "视频";
+    }
+    if format == "GIF" {
+        return "动图";
+    }
+    if ext_of(filename) == "livp" || name_has_any(&name, &["实况", "live photo", "livephoto"]) {
+        return "实况照片";
+    }
+    if name_has_any(
+        &name,
+        &["screenshot", "screen shot", "screen-shot", "截屏", "截图", "snip"],
+    ) || (matches!(format, "PNG" | "WebP") && is_screen_px(width, height))
+    {
+        return "截屏";
+    }
+    if name_has_any(&name, &["自拍", "selfie"]) {
+        return "自拍";
+    }
+    if name_has_any(&name, &["人像", "portrait"]) {
+        return "人像";
+    }
+    if name_has_any(&name, &["长曝光", "long exposure", "longexposure"]) {
+        return "长曝光";
+    }
+    if name_has_any(&name, &["全景", "pano", "panorama"])
+        || matches!((width, height), (Some(w), Some(h)) if aspect_label(w, h) == Some("超宽"))
+    {
+        return "全景照片";
+    }
+    if name_has_any(&name, &["连拍", "burst"]) {
+        return "连拍快照";
+    }
+    "照片"
+}
+
+fn ext_of(filename: &str) -> String {
+    std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn format_label(filename: &str, mime: Option<&str>) -> &'static str {
+    let mime = mime.unwrap_or("").to_ascii_lowercase();
+    let ext = ext_of(filename);
+    if mime.starts_with("video/")
+        || matches!(
+            ext.as_str(),
+            "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi"
+        )
+    {
+        return "视频";
+    }
+    if mime.contains("jpeg") || ext == "jpg" || ext == "jpeg" {
+        return "JPEG";
+    }
+    if mime.contains("png") || ext == "png" {
+        return "PNG";
+    }
+    if mime.contains("webp") || ext == "webp" {
+        return "WebP";
+    }
+    if mime.contains("gif") || ext == "gif" {
+        return "GIF";
+    }
+    if mime.contains("svg") || ext == "svg" {
+        return "SVG";
+    }
+    if mime.contains("heic") || mime.contains("heif") || ext == "heic" || ext == "heif" {
+        return "HEIC";
+    }
+    if mime.contains("avif") || ext == "avif" {
+        return "AVIF";
+    }
+    if mime.contains("bmp") || ext == "bmp" {
+        return "BMP";
+    }
+    if mime.contains("tiff") || ext == "tif" || ext == "tiff" {
+        return "TIFF";
+    }
+    "其他"
+}
+
+fn aspect_label(w: i64, h: i64) -> Option<&'static str> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let ratio = w as f64 / h as f64;
+    if (ratio - 1.0).abs() <= 0.08 {
+        return Some("方图");
+    }
+    if ratio >= 2.2 {
+        return Some("超宽");
+    }
+    if ratio <= 1.0 / 2.2 {
+        return Some("长图");
+    }
+    if ratio > 1.0 {
+        return Some("横图");
+    }
+    Some("竖图")
+}
+
+fn form_label(
+    filename: &str,
+    format: &'static str,
+    width: Option<i64>,
+    height: Option<i64>,
+) -> &'static str {
+    if format == "视频" {
+        return "视频";
+    }
+    if format == "GIF" {
+        return "动图";
+    }
+    if format == "SVG" {
+        return "矢量";
+    }
+    let name = filename.to_lowercase();
+    if name_has_any(
+        &name,
+        &["screenshot", "screen shot", "screen-shot", "截屏", "截图", "snip"],
+    ) {
+        return "截图";
+    }
+    let square = match (width, height) {
+        (Some(w), Some(h)) => aspect_label(w, h) == Some("方图"),
+        _ => false,
+    };
+    let max_side = match (width, height) {
+        (Some(w), Some(h)) => w.max(h),
+        _ => 0,
+    };
+    if name_has_any(&name, &["icon", "logo", "favicon", "图标"])
+        || (square && max_side > 0 && max_side <= 256)
+    {
+        return "图标";
+    }
+    if matches!(format, "PNG" | "WebP") && is_screen_px(width, height) {
+        return "截图";
+    }
+    if matches!(format, "JPEG" | "HEIC") {
+        return "照片";
+    }
+    if matches!(format, "PNG" | "WebP") {
+        return "设计图";
+    }
+    "其他"
+}
+
+fn name_has_any(name: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| name.contains(n))
+}
+
+fn is_screen_px(width: Option<i64>, height: Option<i64>) -> bool {
+    let (Some(w), Some(h)) = (width, height) else {
+        return false;
+    };
+    SCREEN_PX
+        .iter()
+        .any(|(a, b)| (w == *a && h == *b) || (w == *b && h == *a))
+}
+
+fn palette_label(hex: &str) -> Option<&'static str> {
+    let (r, g, b) = parse_hex_color(hex)?;
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d < 1e-4 || l < 0.08 || l > 0.94 {
+        return Some("中性");
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    if s < 0.15 {
+        return Some("中性");
+    }
+    let mut h = if (max - rf).abs() < f32::EPSILON {
+        (gf - bf) / d
+    } else if (max - gf).abs() < f32::EPSILON {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    };
+    if h < 0.0 {
+        h += 6.0;
+    }
+    let hue = h * 60.0;
+    Some(if hue < 80.0 || hue >= 330.0 {
+        "暖色"
+    } else if hue < 165.0 {
+        "绿色"
+    } else {
+        "冷色"
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use crate::library::AppState;
+
+    fn labels(
+        filename: &str,
+        mime: Option<&str>,
+        w: Option<i64>,
+        h: Option<i64>,
+        color: Option<&str>,
+    ) -> Vec<String> {
+        classify(filename, mime, w, h, color, "local", None)
+            .into_iter()
+            .map(|(d, l)| format!("{d}/{l}"))
+            .collect()
+    }
+
+    #[test]
+    fn jpeg_landscape_is_photo_warm() {
+        let got = labels(
+            "trip.jpg",
+            Some("image/jpeg"),
+            Some(1600),
+            Some(900),
+            Some("#C85028"),
+        );
+        assert!(got.iter().any(|t| t == "格式/JPEG"));
+        assert!(got.iter().any(|t| t == "画幅/横图"));
+        assert!(got.iter().any(|t| t == "形态/照片"));
+        assert!(got.iter().any(|t| t == "色系/暖色"));
+        assert!(got.iter().any(|t| t == "来源/本地"));
+        assert!(got.iter().any(|t| t == "媒体类型/照片"));
+        assert!(got.iter().any(|t| t == "主体/未识别"));
+    }
+
+    #[test]
+    fn subject_source_and_media_type() {
+        let car = classify(
+            "front.jpg",
+            Some("image/jpeg"),
+            Some(1600),
+            Some(900),
+            None,
+            "ai",
+            Some("a red sports car"),
+        );
+        let car: Vec<_> = car.into_iter().map(|(d, l)| format!("{d}/{l}")).collect();
+        assert!(car.iter().any(|t| t == "主体/汽车"));
+        let board = classify(
+            "pin.jpg",
+            Some("image/jpeg"),
+            Some(800),
+            Some(1200),
+            None,
+            "plugin",
+            Some("https://www.pinterest.com/board/%E8%B7%91%E8%BB%8A/ 概念车"),
+        );
+        assert!(board.iter().any(|(_, l)| *l == "汽车"));
+        assert!(car.iter().any(|t| t == "来源/AI创作"));
+        let wide = labels("pano.jpg", Some("image/jpeg"), Some(4000), Some(1000), None);
+        assert!(wide.iter().any(|t| t == "媒体类型/全景照片"));
+        let rec = labels("录屏.mp4", Some("video/mp4"), None, None, None);
+        assert!(rec.iter().any(|t| t == "媒体类型/录屏"));
+        let gif = labels("loop.gif", Some("image/gif"), Some(200), Some(200), None);
+        assert!(gif.iter().any(|t| t == "媒体类型/动图"));
+        let collect = classify(
+            "clip.mov",
+            Some("video/quicktime"),
+            None,
+            None,
+            None,
+            "collect",
+            None,
+        );
+        assert!(collect.iter().any(|(_, l)| *l == "收藏"));
+        assert!(collect.iter().any(|(_, l)| *l == "视频"));
+    }
+
+    #[test]
+    fn screenshot_name_and_square_icon() {
+        let shot = labels("Screenshot 2024.png", Some("image/png"), Some(800), Some(600), None);
+        assert!(shot.iter().any(|t| t == "形态/截图"));
+        let icon = labels("app.png", Some("image/png"), Some(128), Some(128), None);
+        assert!(icon.iter().any(|t| t == "形态/图标"));
+        assert!(icon.iter().any(|t| t == "画幅/方图"));
+    }
+
+    #[test]
+    fn gif_svg_portrait_and_neutral() {
+        let gif = labels("loop.gif", Some("image/gif"), Some(400), Some(400), Some("#888888"));
+        assert!(gif.iter().any(|t| t == "格式/GIF"));
+        assert!(gif.iter().any(|t| t == "形态/动图"));
+        assert!(gif.iter().any(|t| t == "色系/中性"));
+        let svg = labels("mark.svg", Some("image/svg+xml"), None, None, None);
+        assert!(svg.iter().any(|t| t == "形态/矢量"));
+        let tall = labels("poster.heic", Some("image/heic"), Some(1080), Some(1920), Some("#2244AA"));
+        assert!(tall.iter().any(|t| t == "画幅/竖图"));
+        assert!(tall.iter().any(|t| t == "形态/照片"));
+        assert!(tall.iter().any(|t| t == "色系/冷色"));
+    }
+
+    #[test]
+    fn png_screen_pixels_are_screenshot_not_icon() {
+        let got = labels("frame.png", Some("image/png"), Some(1920), Some(1080), Some("#3CB44B"));
+        assert!(got.iter().any(|t| t == "形态/截图"));
+        assert!(got.iter().any(|t| t == "色系/绿色"));
+    }
+
+    #[test]
+    fn organize_keeps_manual_tags_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        let conn = state.open_db().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db::insert_asset(
+            &conn,
+            "a1",
+            "截图 2024.png",
+            None,
+            "files/a1.png",
+            Some("image/png"),
+            Some(10),
+            "hash1",
+            None,
+            None,
+            None,
+            "local",
+            None,
+            &now,
+        )
+        .unwrap();
+        db::update_asset_pipeline(
+            &conn,
+            "a1",
+            None,
+            Some(1920),
+            Some(1080),
+            Some("#3366CC"),
+            None,
+            "ready",
+            &now,
+        )
+        .unwrap();
+        db::set_asset_tags(&conn, "a1", &["手工".into()]).unwrap();
+        drop(conn);
+
+        let first = organize_library(&state).unwrap();
+        assert_eq!(first.scanned, 1);
+        assert_eq!(first.tagged, 1);
+        let conn = state.open_db().unwrap();
+        let tags = db::list_assets(&conn, None, 10).unwrap()[0].tags.clone();
+        assert!(tags.iter().any(|t| t == "手工"));
+        assert!(tags.iter().any(|t| t == "整理/格式/PNG"));
+        assert!(tags.iter().any(|t| t == "整理/画幅/横图"));
+        assert!(tags.iter().any(|t| t == "整理/形态/截图"));
+        assert!(tags.iter().any(|t| t == "整理/色系/冷色"));
+        assert!(tags.iter().any(|t| t == "整理/来源/本地"));
+        assert!(tags.iter().any(|t| t == "整理/媒体类型/截屏"));
+        assert!(tags.iter().any(|t| t == "整理/主体/未识别"));
+        drop(conn);
+
+        organize_library(&state).unwrap();
+        let tags = db::list_assets(&state.open_db().unwrap(), None, 10).unwrap()[0]
+            .tags
+            .clone();
+        assert_eq!(tags.iter().filter(|t| *t == "手工").count(), 1);
+        assert_eq!(tags.iter().filter(|t| t.starts_with("整理/")).count(), 7);
+    }
+}

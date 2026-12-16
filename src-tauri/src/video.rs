@@ -27,11 +27,6 @@ pub fn has_ffmpeg() -> bool {
     })
 }
 
-/// 从视频抽取一帧为 JPEG（优先 1s，失败则 0s）。
-pub fn extract_keyframe(video: &Path, out_jpg: &Path) -> Result<(), String> {
-    extract_scaled_frame(video, out_jpg, None)
-}
-
 /// 抽帧或转码为 JPEG，可选最长边缩放（一次完成，避免先解全帧再缩）。
 pub fn extract_scaled_frame(
     input: &Path,
@@ -53,7 +48,10 @@ pub fn extract_scaled_frame(
     let scale = max_side.map(|s| format!("scale='min({s},iw)':-2"));
     for seek in seeks {
         let mut cmd = Command::new("ffmpeg");
-        cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error");
+        cmd.arg("-y")
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error");
         if video && !seek.is_empty() {
             cmd.arg("-ss").arg(seek);
         }
@@ -64,9 +62,7 @@ pub fn extract_scaled_frame(
         }
         cmd.arg(out_jpg);
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        let status = cmd
-            .status()
-            .map_err(|e| format!("ffmpeg 不可用: {e}"))?;
+        let status = cmd.status().map_err(|e| format!("ffmpeg 不可用: {e}"))?;
         if status.success() && out_jpg.exists() {
             log::debug!(
                 target: "inspirex",

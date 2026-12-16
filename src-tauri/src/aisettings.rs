@@ -247,7 +247,11 @@ fn from_env_services() -> AiServices {
     let shared_key = env_first(&["MINIMAX_API_KEY"]);
     let mut text = AiEndpoint {
         provider: env_first(&["TEXT_GEN_PROVIDER", "IMAGE_GEN_PROVIDER"]),
-        base_url: env_first(&["TEXT_GEN_BASE_URL", "IMAGE_GEN_BASE_URL", "MINIMAX_BASE_URL"]),
+        base_url: env_first(&[
+            "TEXT_GEN_BASE_URL",
+            "IMAGE_GEN_BASE_URL",
+            "MINIMAX_BASE_URL",
+        ]),
         api_key: env_first(&["TEXT_GEN_API_KEY", "IMAGE_GEN_API_KEY"]),
         model: env_first(&["TEXT_GEN_MODEL", "IMAGE_CAPTION_MODEL"]),
     };

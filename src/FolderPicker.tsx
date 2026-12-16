@@ -31,18 +31,18 @@ function isPhotosLibrary(path: string): boolean {
   return /\.photoslibrary$/i.test(path.replace(/\/$/, ""));
 }
 
-function shortcutsFor(kind: FolderPickerKind, root: string): { name: string; path: string }[] {
-  if (kind === "volumes") {
-    return [{ name: "外置卷", path: "/Volumes" }];
-  }
-  const home = root.replace(/\/$/, "");
-  return [
-    { name: "家目录", path: home },
-    { name: "桌面", path: `${home}/Desktop` },
-    { name: "图片", path: `${home}/Pictures` },
-    { name: "影片", path: `${home}/Movies` },
-    { name: "下载", path: `${home}/Downloads` },
-  ];
+function shortcutsFor(home: string): { name: string; path: string; kind: FolderPickerKind }[] {
+  const root = home.replace(/\/$/, "");
+  const local = root
+    ? [
+        { name: "家目录", path: root, kind: "local" as const },
+        { name: "桌面", path: `${root}/Desktop`, kind: "local" as const },
+        { name: "图片", path: `${root}/Pictures`, kind: "local" as const },
+        { name: "影片", path: `${root}/Movies`, kind: "local" as const },
+        { name: "下载", path: `${root}/Downloads`, kind: "local" as const },
+      ]
+    : [];
+  return [...local, { name: "外置盘", path: "/Volumes", kind: "volumes" }];
 }
 
 function folderLabel(path: string, fallback: string): string {
@@ -55,6 +55,21 @@ function folderLabel(path: string, fallback: string): string {
   return parts[parts.length - 1] || fallback;
 }
 
+function pathCrumbs(path: string, root: string): { name: string; path: string }[] {
+  const full = path.replace(/\/$/, "");
+  const rootNorm = root.replace(/\/$/, "");
+  const base = full === rootNorm || full.startsWith(`${rootNorm}/`) ? rootNorm : full;
+  const rest =
+    full === base ? [] : full.slice(base.length).split("/").filter(Boolean);
+  const crumbs = [{ name: folderLabel(base, "此文件夹"), path: base }];
+  let acc = base;
+  for (const part of rest) {
+    acc = `${acc}/${part}`;
+    crumbs.push({ name: folderLabel(acc, part), path: acc });
+  }
+  return crumbs;
+}
+
 export function FolderPicker({
   kind,
   title,
@@ -64,8 +79,10 @@ export function FolderPicker({
   onCancel,
 }: Props) {
   const [activeKind, setActiveKind] = useState<FolderPickerKind>(kind);
+  const [homeRoot, setHomeRoot] = useState("");
   const [navPath, setNavPath] = useState<string | null>(null);
   const [listing, setListing] = useState<ExternalListing | null>(null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
 
@@ -86,6 +103,7 @@ export function FolderPicker({
           includeMedia: pickFiles,
         });
         if (cancelled) return;
+        setSelectedPath(null);
         setListing(next);
         console.info("[inspirex]", {
           event: pickFiles ? "file_picker_list" : "folder_picker_list",
@@ -114,9 +132,13 @@ export function FolderPicker({
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel]);
 
+  useEffect(() => {
+    if (activeKind === "local" && listing?.root) setHomeRoot(listing.root);
+  }, [activeKind, listing?.root]);
+
   const shortcuts = useMemo(
-    () => (listing ? shortcutsFor(activeKind, listing.root) : []),
-    [activeKind, listing],
+    () => shortcutsFor(homeRoot || (activeKind === "local" ? listing?.root || "" : "")),
+    [homeRoot, activeKind, listing?.root],
   );
 
   const images = useMemo(
@@ -124,12 +146,22 @@ export function FolderPicker({
     [listing],
   );
 
+  const choosePath = !pickFiles ? selectedPath || listing?.path || "" : "";
   const atVolumesRoot =
     activeKind === "volumes" &&
-    !!listing &&
-    (listing.path === listing.root || listing.path === "/Volumes");
-  const canConfirm = !pickFiles && Boolean(listing?.path) && !atVolumesRoot && !busy;
-  const currentName = listing ? folderLabel(listing.path, "此文件夹") : "";
+    (choosePath === listing?.root || choosePath === "/Volumes" || choosePath === "");
+  const canConfirm = !pickFiles && Boolean(choosePath) && !atVolumesRoot && !busy;
+  const currentName = choosePath ? folderLabel(choosePath, "此文件夹") : "";
+  const crumbs = listing ? pathCrumbs(listing.path, listing.root) : [];
+
+  const enterDir = (path: string, nextKind?: FolderPickerKind) => {
+    setSelectedPath(null);
+    if (nextKind && nextKind !== activeKind) {
+      setListing(null);
+      setActiveKind(nextKind);
+    }
+    setNavPath(nextKind === "volumes" ? null : path);
+  };
 
   const switchKind = (next: FolderPickerKind) => {
     setListing(null);
@@ -148,7 +180,25 @@ export function FolderPicker({
       >
         <header className="folder-picker-head">
           <h2 id="folder-picker-title">{title}</h2>
-          <p className="folder-picker-path">{listing?.path || "正在打开…"}</p>
+          {crumbs.length > 0 ? (
+            <nav className="folder-picker-crumbs" aria-label="当前路径">
+              {crumbs.map((c, i) => (
+                <span key={c.path} className="folder-picker-crumb">
+                  {i > 0 ? <span className="folder-picker-crumb-sep">/</span> : null}
+                  <button
+                    type="button"
+                    className={c.path === listing?.path ? "current" : ""}
+                    title={c.path}
+                    onClick={() => enterDir(c.path)}
+                  >
+                    {c.name}
+                  </button>
+                </span>
+              ))}
+            </nav>
+          ) : (
+            <p className="folder-picker-path">正在打开…</p>
+          )}
         </header>
         {(pickFiles || shortcuts.length > 0) ? (
         <div className="folder-picker-shortcuts">
@@ -170,16 +220,23 @@ export function FolderPicker({
               </button>
             </>
           ) : null}
-          {shortcuts.map((s) => (
+          {shortcuts.map((s) => {
+            const here =
+              s.kind === "volumes"
+                ? activeKind === "volumes" &&
+                  (listing?.path === "/Volumes" || listing?.path === listing?.root)
+                : activeKind === "local" && listing?.path === s.path;
+            return (
             <button
               key={s.path}
               type="button"
-              className={listing?.path === s.path ? "active" : ""}
-              onClick={() => setNavPath(s.path)}
+              className={here ? "active" : ""}
+              onClick={() => enterDir(s.path, s.kind)}
             >
               {s.name}
             </button>
-          ))}
+            );
+          })}
         </div>
         ) : null}
         <div className="folder-picker-list">
@@ -187,7 +244,7 @@ export function FolderPicker({
             <button
               type="button"
               className="folder-picker-item folder-picker-up"
-              onClick={() => setNavPath(listing.parent || listing.root)}
+              onClick={() => enterDir(listing.parent || listing.root)}
             >
               <span className="folder-picker-icon">↑</span>
               <span>上一级</span>
@@ -207,15 +264,40 @@ export function FolderPicker({
             </p>
           ) : null}
           {listing?.folders.map((f) => (
-            <button
+            <div
               key={f.path}
-              type="button"
-              className="folder-picker-item"
-              onClick={() => setNavPath(f.path)}
+              className={`folder-picker-row ${!pickFiles && selectedPath === f.path ? "selected" : ""}`}
             >
-              <span className="folder-picker-icon">📁</span>
-              <span className="folder-picker-name">{f.name}</span>
-            </button>
+              <button
+                type="button"
+                className="folder-picker-item"
+                aria-pressed={!pickFiles && selectedPath === f.path}
+                title={f.path}
+                onClick={() => {
+                  if (pickFiles) {
+                    enterDir(f.path);
+                    return;
+                  }
+                  setSelectedPath(f.path);
+                }}
+                onDoubleClick={() => enterDir(f.path)}
+              >
+                <span className="folder-picker-icon">📁</span>
+                <span className="folder-picker-text">
+                  <span className="folder-picker-name">{f.name}</span>
+                  <span className="folder-picker-sub">{f.path}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="folder-picker-open"
+                title={`进入 ${f.name}`}
+                aria-label={`进入 ${f.name}`}
+                onClick={() => enterDir(f.path)}
+              >
+                ›
+              </button>
+            </div>
           ))}
           {pickFiles
             ? images.map((f) => (
@@ -242,6 +324,14 @@ export function FolderPicker({
           ) : null}
         </div>
         <footer className="folder-picker-foot">
+          {!pickFiles && choosePath ? (
+            <p className="folder-picker-choose" title={choosePath}>
+              {choosePath}
+            </p>
+          ) : (
+            <span />
+          )}
+          <div className="folder-picker-actions">
           <button type="button" onClick={onCancel}>
             取消
           </button>
@@ -252,20 +342,23 @@ export function FolderPicker({
               type="button"
               className="primary"
               disabled={!canConfirm}
+              title={choosePath}
               onClick={() => {
-                if (!listing?.path || !canConfirm) return;
+                if (!choosePath || !canConfirm) return;
                 console.info("[inspirex]", {
                   event: "folder_picker_confirm",
                   kind: activeKind,
-                  path: listing.path,
+                  path: choosePath,
+                  entered: choosePath === listing?.path,
                 });
-                onPick(listing.path);
+                onPick(choosePath);
               }}
             >
               {confirmLabel}
               {currentName ? `「${currentName}」` : ""}
             </button>
           )}
+          </div>
         </footer>
       </div>
     </div>

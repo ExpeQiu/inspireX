@@ -116,7 +116,11 @@ fn pull_due_sources(state: &AppState) -> Result<usize, String> {
         let due = match &src.last_run_at {
             None => true,
             Some(ts) => chrono::DateTime::parse_from_rfc3339(ts)
-                .map(|t| now.signed_duration_since(t.with_timezone(&chrono::Utc)).num_minutes() >= src.interval_min)
+                .map(|t| {
+                    now.signed_duration_since(t.with_timezone(&chrono::Utc))
+                        .num_minutes()
+                        >= src.interval_min
+                })
                 .unwrap_or(true),
         };
         if due {
@@ -235,8 +239,7 @@ fn collect_source_images(source: &Source) -> Result<Vec<RemoteImage>, String> {
         "url_list" => Ok(parse_url_list(&source.url)),
         "html_page" => fetch_html_images(&source.url),
         "plugin_watch" => Err(
-            "盯梢源由浏览器插件自动扫描。Pinterest 会后台打开看板；请保持 Chrome 已登录。"
-                .into(),
+            "盯梢源由浏览器插件自动扫描。Pinterest 会后台打开看板；请保持 Chrome 已登录。".into(),
         ),
         _ => {
             let xml = fetch_text(&source.url)?;
@@ -263,7 +266,7 @@ pub fn report_source_run(state: &AppState, source_id: &str, summary: &str) -> Re
     Ok(())
 }
 
-fn fetch_text(url: &str) -> Result<String, String> {
+pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
     if let Some(path) = url.strip_prefix("file://") {
         return std::fs::read_to_string(path).map_err(|e| format!("读本地 feed: {e}"));
     }
@@ -390,7 +393,7 @@ fn attr_in_tag(block: &str, tag: &str, attr: &str) -> Option<String> {
     attr_generic(&block[s..=gt], attr)
 }
 
-fn attr_generic(fragment: &str, attr: &str) -> Option<String> {
+pub(crate) fn attr_generic(fragment: &str, attr: &str) -> Option<String> {
     let lower = fragment.to_ascii_lowercase();
     let key = format!("{attr}=");
     let s = lower.find(&key)?;
@@ -420,7 +423,10 @@ fn strip_cdata(s: &str) -> String {
     if let Some(inner) = t
         .strip_prefix("<![CDATA[")
         .and_then(|x| x.strip_suffix("]]"))
-        .or_else(|| t.strip_prefix("<![CDATA[").and_then(|x| x.strip_suffix("]]>")) )
+        .or_else(|| {
+            t.strip_prefix("<![CDATA[")
+                .and_then(|x| x.strip_suffix("]]>"))
+        })
     {
         inner.trim().to_string()
     } else {
@@ -440,7 +446,7 @@ fn is_pinterest_url(url: &str) -> bool {
     login_wall_reason(url).is_some()
 }
 
-fn login_wall_reason(url: &str) -> Option<&'static str> {
+pub(crate) fn login_wall_reason(url: &str) -> Option<&'static str> {
     let l = url.to_ascii_lowercase();
     let host = l
         .strip_prefix("https://")
@@ -523,7 +529,7 @@ pub fn parse_html_images(html: &str, base_url: &str) -> Vec<RemoteImage> {
     out
 }
 
-fn find_tags(html: &str, tag: &str) -> Vec<String> {
+pub(crate) fn find_tags(html: &str, tag: &str) -> Vec<String> {
     let lower = html.to_ascii_lowercase();
     let start_pat = format!("<{tag}");
     let mut out = Vec::new();
@@ -571,7 +577,7 @@ fn parse_srcset(srcset: &str) -> Option<String> {
     best.map(|(_, u)| u)
 }
 
-fn resolve_url(base: &str, href: &str) -> Option<String> {
+pub(crate) fn resolve_url(base: &str, href: &str) -> Option<String> {
     let href = unescape(href.trim());
     if href.is_empty()
         || href.starts_with("data:")
@@ -639,7 +645,7 @@ fn skip_noise_url(url: &str) -> bool {
         || l.contains("/spacer")
 }
 
-fn robots_allows(page_url: &str) -> bool {
+pub(crate) fn robots_allows(page_url: &str) -> bool {
     let Some((origin, path)) = origin_and_path(page_url) else {
         return true;
     };
@@ -732,7 +738,10 @@ mod tests {
         let items = parse_feed(xml);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].image_url, "https://cdn.example.com/a.png");
-        assert_eq!(items[0].page_url.as_deref(), Some("https://example.com/post"));
+        assert_eq!(
+            items[0].page_url.as_deref(),
+            Some("https://example.com/post")
+        );
     }
 
     #[test]
@@ -778,7 +787,8 @@ mod tests {
                 let path = request.url().split('?').next().unwrap_or("/").to_string();
                 if path.contains("sample.png") {
                     let cursor = Cursor::new(png_clone.clone());
-                    let mut resp = Response::new(StatusCode(200), vec![], cursor, Some(png_clone.len()), None);
+                    let mut resp =
+                        Response::new(StatusCode(200), vec![], cursor, Some(png_clone.len()), None);
                     let _ = resp.add_header(
                         Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap(),
                     );
@@ -793,7 +803,8 @@ mod tests {
                         None,
                     );
                     let _ = resp.add_header(
-                        Header::from_bytes(&b"Content-Type"[..], &b"application/rss+xml"[..]).unwrap(),
+                        Header::from_bytes(&b"Content-Type"[..], &b"application/rss+xml"[..])
+                            .unwrap(),
                     );
                     let _ = request.respond(resp);
                 }
@@ -840,10 +851,18 @@ mod tests {
         let items = parse_html_images(html, "https://example.com/gallery/page");
         let urls: Vec<_> = items.iter().map(|i| i.image_url.as_str()).collect();
         assert!(urls.contains(&"https://example.com/hero.png"), "{urls:?}");
-        assert!(urls.contains(&"https://example.com/gallery/a.jpg"), "{urls:?}");
-        assert!(urls.contains(&"https://example.com/gallery/b-800.jpg"), "{urls:?}");
+        assert!(
+            urls.contains(&"https://example.com/gallery/a.jpg"),
+            "{urls:?}"
+        );
+        assert!(
+            urls.contains(&"https://example.com/gallery/b-800.jpg"),
+            "{urls:?}"
+        );
         assert!(urls.contains(&"https://cdn.example.com/c.webp"), "{urls:?}");
-        assert!(!urls.iter().any(|u| u.contains("favicon") || u.contains(".svg") || u.contains("data:")));
+        assert!(!urls
+            .iter()
+            .any(|u| u.contains("favicon") || u.contains(".svg") || u.contains("data:")));
     }
 
     #[test]
@@ -942,7 +961,11 @@ mod tests {
         let assets = db::list_assets(&conn, None, 10).unwrap();
         assert_eq!(assets[0].source_kind, "web");
         assert_eq!(assets[0].source_ref.as_deref(), Some(src.id.as_str()));
-        assert!(assets[0].source_url.as_deref().unwrap().contains("/gallery"));
+        assert!(assets[0]
+            .source_url
+            .as_deref()
+            .unwrap()
+            .contains("/gallery"));
     }
 
     #[test]

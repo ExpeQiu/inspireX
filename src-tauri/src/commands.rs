@@ -4,7 +4,7 @@ use crate::browse::{ExternalListing, HubCopyResult, HubStatus, IndexRoot, LocalI
 use crate::finder_tags::{FinderTag, FinderTagValue};
 use crate::library::AppState;
 use crate::models::{
-    Asset, CreatePromptPreset, CreateSource, DeleteAssetResult, Folder, GenerateRequest, GenJob,
+    Asset, CreatePromptPreset, CreateSource, DeleteAssetResult, Folder, GenJob, GenerateRequest,
     IngestImportRequest, LibraryInfo, MinedPrompt, PromptCategory, PromptPreset, SearchQuery,
     Source, Tag, UpdateAssetMeta, UpdatePromptPreset,
 };
@@ -99,6 +99,13 @@ pub fn set_asset_tags(
     tags: Vec<String>,
 ) -> Result<(), String> {
     rpc::set_asset_tags(&state, asset_id, tags)
+}
+
+#[tauri::command]
+pub fn organize_library(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::organize::OrganizeResult, String> {
+    rpc::organize_library(&state)
 }
 
 #[tauri::command]
@@ -202,6 +209,21 @@ pub fn set_hub_folder(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub fn clear_hub_folder() -> Result<(), String> {
+    rpc::clear_hub_folder()
+}
+
+#[tauri::command]
+pub fn get_primary_source() -> String {
+    rpc::get_primary_source()
+}
+
+#[tauri::command]
+pub fn set_primary_source(path: String) -> Result<String, String> {
+    rpc::set_primary_source(path)
+}
+
+#[tauri::command]
 pub fn copy_to_hub(paths: Vec<String>, dest_dir: Option<String>) -> Result<HubCopyResult, String> {
     rpc::copy_to_hub(paths, dest_dir)
 }
@@ -234,14 +256,16 @@ pub fn list_finder_tags() -> Vec<FinderTag> {
 
 #[tauri::command]
 pub async fn list_browse_by_tag(
+    state: State<'_, Arc<AppState>>,
     path: Option<String>,
     tag: String,
     limit: Option<usize>,
     offset: Option<usize>,
     kind: Option<String>,
 ) -> Result<ExternalListing, String> {
+    let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        rpc::list_browse_by_tag(path, tag, limit, offset, kind)
+        rpc::list_browse_by_tag(&state, path, tag, limit, offset, kind)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -249,28 +273,41 @@ pub async fn list_browse_by_tag(
 
 #[tauri::command]
 pub async fn list_all_linked_media(
+    state: State<'_, Arc<AppState>>,
     tag: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<ExternalListing, String> {
-    tauri::async_runtime::spawn_blocking(move || rpc::list_all_linked_media(tag, limit, offset))
-        .await
-        .map_err(|e| e.to_string())?
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        rpc::list_all_linked_media(&state, tag, limit, offset)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_finder_tags(path: String) -> Result<Vec<FinderTagValue>, String> {
-    rpc::get_finder_tags(path)
+pub fn get_finder_tags(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Vec<FinderTagValue>, String> {
+    rpc::get_finder_tags(&state, path)
 }
 
 #[tauri::command]
 pub fn apply_finder_tag(
+    state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
     tag: String,
     color: Option<u8>,
     remove: Option<bool>,
 ) -> Result<usize, String> {
-    rpc::apply_finder_tag(paths, tag, color, remove)
+    rpc::apply_finder_tag(&state, paths, tag, color, remove)
+}
+
+#[tauri::command]
+pub fn set_thumb_root(state: State<'_, Arc<AppState>>, path: String) -> Result<String, String> {
+    crate::library::set_thumb_root(&state, &path)
 }
 
 #[tauri::command]
@@ -291,10 +328,7 @@ pub fn list_sources(state: State<'_, Arc<AppState>>) -> Result<Vec<Source>, Stri
 }
 
 #[tauri::command]
-pub fn create_source(
-    state: State<'_, Arc<AppState>>,
-    req: CreateSource,
-) -> Result<Source, String> {
+pub fn create_source(state: State<'_, Arc<AppState>>, req: CreateSource) -> Result<Source, String> {
     crate::subscribe::create_source(&state, req)
 }
 
@@ -443,6 +477,22 @@ pub fn sync_vprompt_prompts(
     path: Option<String>,
 ) -> Result<crate::vprompt::VpromptSyncResult, String> {
     rpc::sync_vprompt_prompts(&state, root.or(path))
+}
+
+#[tauri::command]
+pub fn list_collects(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<i64>,
+) -> Result<Vec<crate::models::CollectArchive>, String> {
+    crate::collect::list_collects(&state, limit)
+}
+
+#[tauri::command]
+pub fn collect_url(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+) -> Result<crate::models::CollectArchive, String> {
+    crate::collect::collect_url(&state, &url)
 }
 
 #[tauri::command]

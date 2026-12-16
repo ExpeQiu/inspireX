@@ -54,13 +54,7 @@ const SYSTEM_VOLUME_NAMES: &[&str] = &[
 
 const PICKER_MEDIA_CAP: usize = 400;
 
-const LOCAL_SKIP_NAMES: &[&str] = &[
-    "Library",
-    "Applications",
-    "Public",
-    "Sites",
-    "InspireX",
-];
+const LOCAL_SKIP_NAMES: &[&str] = &["Library", "Applications", "Public", "Sites", "InspireX"];
 
 const ALL_LINKED_SCAN_CAP: usize = 2000;
 const WALK_SKIP_DIR_NAMES: &[&str] = &["InspireX", "node_modules", ".git"];
@@ -99,6 +93,9 @@ pub const VOLUMES_VIRTUAL_ROOT: &str = "inspirex://volumes";
 pub struct IndexRoot {
     pub name: String,
     pub path: String,
+    /// 由 `primary-source` 在列出时标注，不写入索引 JSON。
+    #[serde(default)]
+    pub primary: bool,
 }
 
 pub type LocalIndexRoot = IndexRoot;
@@ -162,6 +159,87 @@ pub fn local_roots_config_file() -> PathBuf {
     index_roots_config_file("local")
 }
 
+/// 主要源文件夹路径文件。只记用户在界面里选定的那一条，不用环境变量盖回。
+pub fn primary_source_file() -> PathBuf {
+    std::env::var("INSPIREX_PRIMARY_SOURCE_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("InspireX")
+                .join("primary-source")
+        })
+}
+
+pub fn read_primary_source() -> String {
+    std::fs::read_to_string(primary_source_file())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+pub fn set_primary_source(path: &str) -> Result<String, String> {
+    let config = primary_source_file();
+    if let Some(parent) = config.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        std::fs::write(&config, "").map_err(|e| e.to_string())?;
+        log::info!(
+            target: "inspirex",
+            "primary_source_clear config={}",
+            config.display()
+        );
+        return Ok(String::new());
+    }
+    let target = PathBuf::from(trimmed);
+    if !target.exists() {
+        return Err(format!("路径不存在: {}", target.display()));
+    }
+    if !target.is_dir() {
+        return Err(format!("不是目录: {}", target.display()));
+    }
+    let canon = target.canonicalize().unwrap_or(target);
+    let text = canon.display().to_string();
+    std::fs::write(&config, format!("{text}\n")).map_err(|e| e.to_string())?;
+    log::info!(
+        target: "inspirex",
+        "primary_source_set path={} config={}",
+        text,
+        config.display()
+    );
+    Ok(text)
+}
+
+fn apply_primary_flag(roots: &mut Vec<IndexRoot>) {
+    let primary = read_primary_source();
+    if primary.is_empty() {
+        for r in roots.iter_mut() {
+            r.primary = false;
+        }
+        return;
+    }
+    let want = PathBuf::from(&primary);
+    let mut idx = None;
+    for (i, r) in roots.iter_mut().enumerate() {
+        let hit = same_path(Path::new(&r.path), &want);
+        r.primary = hit;
+        if hit {
+            idx = Some(i);
+        }
+    }
+    if let Some(i) = idx {
+        if i != 0 {
+            let item = roots.remove(i);
+            roots.insert(0, item);
+        }
+    }
+}
+
 fn name_for_index_path(path: &Path) -> String {
     if is_photos_library(path) {
         return photos_library_label(path);
@@ -209,6 +287,7 @@ fn read_index_roots_file(config: &Path) -> Vec<IndexRoot> {
                 IndexRoot {
                     name: name_for_index_path(&p),
                     path,
+                    primary: false,
                 }
             })
             .collect();
@@ -240,6 +319,7 @@ fn env_index_root_extra(kind: &str) -> Option<IndexRoot> {
             IndexRoot {
                 name: name_for_index_path(&p),
                 path,
+                primary: false,
             }
         })
 }
@@ -254,6 +334,7 @@ pub fn list_index_roots(kind: &str) -> Vec<IndexRoot> {
             roots.insert(0, extra);
         }
     }
+    apply_primary_flag(&mut roots);
     roots
 }
 
@@ -277,9 +358,7 @@ pub fn add_index_root(kind: &str, path: &Path) -> Result<Vec<IndexRoot>, String>
     if !target.is_dir() {
         return Err(format!("不是目录: {}", target.display()));
     }
-    let canon = target
-        .canonicalize()
-        .unwrap_or_else(|_| target.clone());
+    let canon = target.canonicalize().unwrap_or_else(|_| target.clone());
     let name = name_for_index_path(&canon);
     let config = index_roots_config_file(kind);
     let mut roots = read_index_roots_file(&config);
@@ -302,6 +381,7 @@ pub fn add_index_root(kind: &str, path: &Path) -> Result<Vec<IndexRoot>, String>
     roots.push(IndexRoot {
         name: name.clone(),
         path: canon.display().to_string(),
+        primary: false,
     });
     write_index_roots_file(&config, &roots)?;
     log::info!(
@@ -369,9 +449,7 @@ fn ensure_under_any_index_root(kind: &str, path: &Path) -> Result<PathBuf, Strin
     let label = index_kind_label(kind);
     let roots = list_index_roots(kind);
     if roots.is_empty() {
-        return Err(format!(
-            "尚未绑定{label}索引，请用「追加文件夹」添加目录"
-        ));
+        return Err(format!("尚未绑定{label}索引，请用「追加文件夹」添加目录"));
     }
     let path_c = path
         .canonicalize()
@@ -452,9 +530,8 @@ pub fn list_browse_for_kind(
             return Ok(list_index_listing(kind));
         }
         let safe = ensure_under_kind(&target, kind)?;
-        let bound = matching_index_root(kind, &safe).ok_or_else(|| {
-            format!("不在已绑定的{}索引内", index_kind_label(kind))
-        })?;
+        let bound = matching_index_root(kind, &safe)
+            .ok_or_else(|| format!("不在已绑定的{}索引内", index_kind_label(kind)))?;
         let mut listing = list_external_dir(&safe, media_limit, media_offset, &bound)?;
         listing.root = virtual_root.to_string();
         if same_path(&safe, &bound) {
@@ -483,6 +560,16 @@ pub fn linked_source_roots() -> Vec<(&'static str, PathBuf)> {
     let hub = default_hub_root();
     if !hub.as_os_str().is_empty() {
         out.push(("hub", hub));
+    }
+    let primary = read_primary_source();
+    if !primary.is_empty() {
+        let want = PathBuf::from(&primary);
+        if let Some(i) = out.iter().position(|(_, path)| same_path(path, &want)) {
+            if i != 0 {
+                let item = out.remove(i);
+                out.insert(0, item);
+            }
+        }
     }
     out
 }
@@ -653,9 +740,7 @@ pub fn list_picker_dir_under(
     }
 
     let t0 = std::time::Instant::now();
-    let root_canon = root
-        .canonicalize()
-        .unwrap_or_else(|_| root.to_path_buf());
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let at_root = same_path(&safe, root);
     let mut folders = Vec::new();
     let mut media = Vec::new();
@@ -779,6 +864,21 @@ pub fn read_hub_config(config: &Path) -> Option<PathBuf> {
     }
 }
 
+/// 解除中转站绑定：只清配置，不删除云同步目录里的文件。
+pub fn clear_hub_root() -> Result<(), String> {
+    let config = hub_config_file();
+    if let Some(parent) = config.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&config, "").map_err(|e| e.to_string())?;
+    log::info!(
+        target: "inspirex",
+        "hub_unbind config={}",
+        config.display()
+    );
+    Ok(())
+}
+
 pub fn write_hub_config(config: &Path, path: &Path) -> Result<(), String> {
     if let Some(parent) = config.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -889,15 +989,12 @@ pub fn set_hub_root(path: &Path) -> Result<PathBuf, String> {
         return Err("中转站路径为空".into());
     }
     let target = PathBuf::from(trimmed);
-    std::fs::create_dir_all(&target).map_err(|e| {
-        format!("无法创建中转站目录 {}: {e}", target.display())
-    })?;
+    std::fs::create_dir_all(&target)
+        .map_err(|e| format!("无法创建中转站目录 {}: {e}", target.display()))?;
     if !target.is_dir() {
         return Err(format!("不是目录: {}", target.display()));
     }
-    let canon = target
-        .canonicalize()
-        .unwrap_or_else(|_| target.clone());
+    let canon = target.canonicalize().unwrap_or_else(|_| target.clone());
     write_hub_config(&hub_config_file(), &canon)?;
     log::info!(
         target: "inspirex",
@@ -1026,7 +1123,10 @@ pub fn copy_into_dir(paths: &[String], dest_dir: &Path) -> Result<HubCopyResult,
     })
 }
 
-pub fn copy_into_hub(paths: Vec<String>, dest_dir: Option<String>) -> Result<HubCopyResult, String> {
+pub fn copy_into_hub(
+    paths: Vec<String>,
+    dest_dir: Option<String>,
+) -> Result<HubCopyResult, String> {
     if !hub_is_bound() {
         return Err("尚未绑定中转站文件夹".into());
     }
@@ -1316,7 +1416,9 @@ fn photos_library_label(path: &Path) -> String {
 }
 
 fn enclosing_photos_library(path: &Path) -> Option<PathBuf> {
-    path.ancestors().find(|p| is_photos_library(p)).map(|p| p.to_path_buf())
+    path.ancestors()
+        .find(|p| is_photos_library(p))
+        .map(|p| p.to_path_buf())
 }
 
 fn photos_libraries_under(pictures: &Path) -> Vec<ExternalItem> {
@@ -1682,7 +1784,9 @@ mod tests {
     fn skips_system_volume_names() {
         assert!(is_system_volume_name("Macintosh HD"));
         assert!(is_system_volume_name("Macintosh HD - Data"));
-        assert!(is_system_volume_name("com.apple.TimeMachine.localsnapshots"));
+        assert!(is_system_volume_name(
+            "com.apple.TimeMachine.localsnapshots"
+        ));
         assert!(!is_system_volume_name("Q-V-P"));
         assert!(!is_system_volume_name("Lexar"));
     }
@@ -1735,7 +1839,8 @@ mod tests {
         fs::create_dir(&hub).unwrap();
         fs::write(hub.join("a.png"), b"old").unwrap();
         fs::write(dir.path().join("a.png"), b"new").unwrap();
-        let result = copy_into_dir(&[dir.path().join("a.png").display().to_string()], &hub).unwrap();
+        let result =
+            copy_into_dir(&[dir.path().join("a.png").display().to_string()], &hub).unwrap();
         assert_eq!(result.copied, 1);
         assert!(hub.join("a-1.png").is_file());
         assert_eq!(fs::read(hub.join("a.png")).unwrap(), b"old");
@@ -1884,7 +1989,10 @@ mod tests {
 
         let left = remove_local_index_root(&a).unwrap();
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0].path, b.canonicalize().unwrap().display().to_string());
+        assert_eq!(
+            left[0].path,
+            b.canonicalize().unwrap().display().to_string()
+        );
     }
 
     #[test]
@@ -1950,7 +2058,8 @@ mod tests {
         fs::create_dir(dir.path().join("Pictures")).unwrap();
         fs::create_dir(dir.path().join("Pictures").join("album")).unwrap();
 
-        let inner = list_picker_dir_under(Some(&dir.path().join("Pictures")), dir.path(), false).unwrap();
+        let inner =
+            list_picker_dir_under(Some(&dir.path().join("Pictures")), dir.path(), false).unwrap();
         assert!(inner.parent.is_some());
         assert!(inner.folders.iter().any(|f| f.name == "album"));
 
@@ -2014,11 +2123,7 @@ mod tests {
         );
 
         let listing = list_all_linked_media_from(
-            vec![
-                ("local", local),
-                ("volumes", vol),
-                ("hub", hub),
-            ],
+            vec![("local", local), ("volumes", vol), ("hub", hub)],
             72,
             0,
         );
@@ -2030,5 +2135,54 @@ mod tests {
         assert_eq!(listing.total_media, 4, "{names:?}");
         assert!(!listing.truncated);
         assert!(listing.folders.is_empty());
+    }
+
+    #[test]
+    fn primary_source_orders_bound_root_first() {
+        let dir = tempdir().unwrap();
+        let cfg = dir.path().join("local-roots.json");
+        let primary = dir.path().join("primary-source");
+        std::env::set_var("INSPIREX_LOCAL_ROOTS_CONFIG", &cfg);
+        std::env::set_var("INSPIREX_PRIMARY_SOURCE_FILE", &primary);
+        std::env::remove_var("INSPIREX_LOCAL_ROOT");
+
+        let a = dir.path().join("album-a");
+        let b = dir.path().join("album-b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        add_local_index_root(&a).unwrap();
+        add_local_index_root(&b).unwrap();
+
+        let before = list_local_index_roots();
+        assert!(!before.iter().any(|r| r.primary));
+
+        let saved = set_primary_source(b.to_str().unwrap()).unwrap();
+        assert_eq!(saved, b.canonicalize().unwrap().display().to_string());
+        let roots = list_local_index_roots();
+        assert!(roots[0].primary);
+        assert_eq!(roots[0].path, saved);
+        assert!(!roots[1].primary);
+
+        set_primary_source("").unwrap();
+        assert!(read_primary_source().is_empty());
+        assert!(!list_local_index_roots().iter().any(|r| r.primary));
+    }
+
+    #[test]
+    fn clear_hub_root_unbinds_and_keeps_files() {
+        let dir = tempdir().unwrap();
+        let cfg = dir.path().join("hub-root");
+        let hub = dir.path().join("cloud");
+        fs::create_dir(&hub).unwrap();
+        fs::write(hub.join("keep.png"), b"x").unwrap();
+        std::env::set_var("INSPIREX_HUB_CONFIG", &cfg);
+        std::env::remove_var("INSPIREX_HUB_ROOT");
+        set_hub_root(&hub).unwrap();
+        assert!(hub_is_bound());
+
+        clear_hub_root().unwrap();
+        assert!(!hub_is_bound());
+        assert!(hub.join("keep.png").is_file());
+        assert!(read_hub_config(&cfg).is_none());
     }
 }

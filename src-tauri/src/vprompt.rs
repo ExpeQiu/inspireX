@@ -177,9 +177,8 @@ pub fn scan_image_prompts(root: &Path) -> Result<Vec<ParsedImagePrompt>, String>
         if !sample.is_file() {
             continue;
         }
-        let markdown = fs::read_to_string(&sample).map_err(|e| {
-            format!("读取 {} 失败: {e}", sample.display())
-        })?;
+        let markdown = fs::read_to_string(&sample)
+            .map_err(|e| format!("读取 {} 失败: {e}", sample.display()))?;
         items.extend(parse_image_collection(&markdown, &folder));
     }
     Ok(items)
@@ -281,11 +280,7 @@ fn parse_image_body(body: &str) -> ParsedBody {
         };
     }
     ParsedBody {
-        body: dict_line
-            .trim()
-            .trim_end_matches("---")
-            .trim()
-            .to_string(),
+        body: dict_line.trim().trim_end_matches("---").trim().to_string(),
         source_id,
     }
 }
@@ -402,8 +397,15 @@ fn category_source_key(folder: &str) -> String {
     format!("vprompt:image:{folder}")
 }
 
-pub fn sync_prompts(state: &AppState, root_override: Option<String>) -> Result<VpromptSyncResult, String> {
-    let run_id = uuid::Uuid::new_v4().to_string().chars().take(8).collect::<String>();
+pub fn sync_prompts(
+    state: &AppState,
+    root_override: Option<String>,
+) -> Result<VpromptSyncResult, String> {
+    let run_id = uuid::Uuid::new_v4()
+        .to_string()
+        .chars()
+        .take(8)
+        .collect::<String>();
     let root = resolve_root(root_override.as_deref());
     if !is_store_root(&root) {
         return Err(format!(
@@ -429,8 +431,8 @@ pub fn sync_prompts(state: &AppState, root_override: Option<String>) -> Result<V
         let cat_key = category_source_key(&item.category_key);
         let category_id = if let Some(id) = category_ids.get(&cat_key) {
             id.clone()
-        } else if let Some(existing) = db::get_prompt_category_by_source_key(&conn, &cat_key)
-            .map_err(|e| e.to_string())?
+        } else if let Some(existing) =
+            db::get_prompt_category_by_source_key(&conn, &cat_key).map_err(|e| e.to_string())?
         {
             if existing.name != item.category_name {
                 db::update_prompt_category_name(&conn, &existing.id, &item.category_name)
@@ -451,8 +453,8 @@ pub fn sync_prompts(state: &AppState, root_override: Option<String>) -> Result<V
             cat.id
         };
 
-        if let Some(mut preset) = db::get_prompt_preset_by_source_uid(&conn, &item.uid)
-            .map_err(|e| e.to_string())?
+        if let Some(mut preset) =
+            db::get_prompt_preset_by_source_uid(&conn, &item.uid).map_err(|e| e.to_string())?
         {
             let changed = preset.name != item.title
                 || preset.body != item.body

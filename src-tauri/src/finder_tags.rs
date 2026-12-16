@@ -1,8 +1,7 @@
 //! macOS Finder 标签（kMDItemUserTags）：侧栏色点、筛选、贴到文件。
 
 use crate::browse::{
-    default_local_root, ensure_readable, item_from_path, ExternalKind,
-    ExternalListing,
+    default_local_root, item_from_path, ExternalKind, ExternalListing,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -143,6 +142,7 @@ pub fn get_path_tags(path: &Path) -> Result<Vec<FinderTagValue>, String> {
     Ok(raws.iter().map(|s| parse_tag_entry(s)).collect())
 }
 
+#[allow(dead_code)]
 pub fn set_path_tags(path: &Path, tags: &[FinderTagValue]) -> Result<(), String> {
     if tags.is_empty() {
         let _ = Command::new("xattr")
@@ -154,7 +154,11 @@ pub fn set_path_tags(path: &Path, tags: &[FinderTagValue]) -> Result<(), String>
     let encoded: Vec<String> = tags.iter().map(encode_tag_entry).collect();
     let bytes = strings_to_bplist(&encoded)?;
     let st = Command::new("xattr")
-        .args(["-wx", "com.apple.metadata:_kMDItemUserTags", &bytes_to_hex(&bytes)])
+        .args([
+            "-wx",
+            "com.apple.metadata:_kMDItemUserTags",
+            &bytes_to_hex(&bytes),
+        ])
         .arg(path)
         .status()
         .map_err(|e| format!("xattr: {e}"))?;
@@ -165,7 +169,13 @@ pub fn set_path_tags(path: &Path, tags: &[FinderTagValue]) -> Result<(), String>
     Ok(())
 }
 
-pub fn apply_tag(path: &Path, name: &str, color: u8, remove: bool) -> Result<Vec<FinderTagValue>, String> {
+#[allow(dead_code)]
+pub fn apply_tag(
+    path: &Path,
+    name: &str,
+    color: u8,
+    remove: bool,
+) -> Result<Vec<FinderTagValue>, String> {
     let mut tags = get_path_tags(path)?;
     if remove {
         tags.retain(|t| t.name != name);
@@ -214,9 +224,26 @@ pub fn list_by_finder_tag(
     media_limit: usize,
     media_offset: usize,
     listing_root: &Path,
+    extra: &[PathBuf],
 ) -> Result<ExternalListing, String> {
     let t0 = Instant::now();
-    let paths = mdfind_tag(scope, tag)?;
+    let mut paths = match mdfind_tag(scope, tag) {
+        Ok(paths) => paths,
+        Err(err) => {
+            if extra.is_empty() {
+                return Err(err);
+            }
+            log::warn!(target: "inspirex", "browse_tag_mdfind_skip err={}", err);
+            Vec::new()
+        }
+    };
+    for p in extra {
+        if path_under(p, scope) {
+            paths.push(p.clone());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| seen.insert(p.display().to_string()));
     let mut folders = Vec::new();
     let mut media = Vec::new();
     let mut total_media = 0usize;
@@ -306,30 +333,6 @@ pub fn tag_scope_for(path: &Path) -> PathBuf {
         return first_level_under(path, &local);
     }
     path.to_path_buf()
-}
-
-pub fn ensure_and_apply(
-    paths: &[String],
-    tag: &str,
-    color: u8,
-    remove: bool,
-) -> Result<usize, String> {
-    let mut ok = 0usize;
-    for raw in paths {
-        let p = PathBuf::from(raw);
-        let safe = ensure_readable(&p)?;
-        apply_tag(&safe, tag, color, remove)?;
-        ok += 1;
-    }
-    log::info!(
-        target: "inspirex",
-        "finder_tag_apply tag={} remove={} files={} ok={}",
-        tag,
-        remove,
-        paths.len(),
-        ok
-    );
-    Ok(ok)
 }
 
 #[cfg(test)]

@@ -1,8 +1,15 @@
 /** 浏览器主界面子页面路径（localhost:1420/…）。 */
 
-export type Mode = "browse" | "library" | "subscribe" | "created" | "generate" | "settings";
+export type Mode = "browse" | "library" | "subscribe" | "subscribed" | "created" | "generate" | "settings" | "organize" | "collect";
 export type BrowseKind = "volumes" | "local" | "hub";
-export type AppModule = "library" | "generate" | "settings";
+export type AppModule = "library" | "organize" | "generate" | "collect" | "subscribe" | "settings";
+export const ORGANIZE_DIMS = ["主体", "来源", "媒体类型", "格式", "画幅", "形态", "色系"] as const;
+export type OrganizeDim = (typeof ORGANIZE_DIMS)[number];
+
+export function parseOrganizeDim(raw: string | null | undefined): OrganizeDim {
+  if (raw && (ORGANIZE_DIMS as readonly string[]).includes(raw)) return raw as OrganizeDim;
+  return "格式";
+}
 export type GenerateView = "prompt" | "generate" | "created";
 
 export type RouteState = {
@@ -14,6 +21,8 @@ export type RouteState = {
   colorFilter: string | null;
   generateView?: GenerateView;
   promptCategoryId?: string | null;
+  organizeDim?: OrganizeDim;
+  organizeBucket?: string | null;
 };
 
 const VIRTUAL_PREFIX = "inspirex://";
@@ -24,17 +33,23 @@ export const PATHS = {
   local: "/local",
   hub: "/hub",
   subscribe: "/subscribe",
+  subscribed: "/subscribed",
   created: "/created",
   generate: "/generate",
   generatePrompt: "/generate/prompt",
   generateCreated: "/generate/created",
+  collect: "/collect",
   settings: "/settings",
+  organize: "/organize",
 } as const;
 
-/** browse / library / subscribe / created / 文件夹都属素材管理；generate 是 AI 生图；settings 独立。 */
+/** browse / library / subscribed / created / 文件夹都属素材管理。subscribe 是订阅配置；organize 是整理；generate 是 AI 生图；collect 是收藏；settings 独立。 */
 export function appModule(mode: Mode): AppModule {
   if (mode === "generate") return "generate";
   if (mode === "settings") return "settings";
+  if (mode === "organize") return "organize";
+  if (mode === "collect") return "collect";
+  if (mode === "subscribe") return "subscribe";
   return "library";
 }
 
@@ -70,6 +85,10 @@ function queryOf(state: RouteState): string {
   }
   if (state.tagFilter) q.set("tag", state.tagFilter);
   if (state.mode === "library" && state.colorFilter) q.set("color", state.colorFilter);
+  if (state.mode === "organize") {
+    if (state.organizeDim && state.organizeDim !== "格式") q.set("dim", state.organizeDim);
+    if (state.organizeBucket) q.set("bucket", state.organizeBucket);
+  }
   const s = q.toString();
   return s ? `?${s}` : "";
 }
@@ -79,9 +98,12 @@ export function toHref(state: RouteState): string {
   if (state.viewFolderId) {
     return `${folderPath(state.viewFolderId)}${queryOf({ ...state, mode: "library" })}`;
   }
+  if (state.mode === "organize") return `${PATHS.organize}${queryOf(state)}`;
   if (state.mode === "library") return `${PATHS.library}${queryOf(state)}`;
   if (state.mode === "subscribe") return `${PATHS.subscribe}${queryOf(state)}`;
+  if (state.mode === "subscribed") return `${PATHS.subscribed}${queryOf(state)}`;
   if (state.mode === "created") return `${PATHS.created}${queryOf(state)}`;
+  if (state.mode === "collect") return `${PATHS.collect}${queryOf(state)}`;
   if (state.mode === "generate") {
     if (state.generateView === "prompt") {
       if (state.promptCategoryId) {
@@ -113,6 +135,8 @@ export function parseAppUrl(pathname: string, search: string): RouteState {
     colorFilter,
     generateView: "generate",
     promptCategoryId: null,
+    organizeDim: "格式",
+    organizeBucket: null,
   };
 
   const folderMatch = segs.match(/^\/folders\/([^/]+)$/);
@@ -125,14 +149,29 @@ export function parseAppUrl(pathname: string, search: string): RouteState {
     };
   }
 
+  if (segs === PATHS.organize) {
+    return {
+      ...base,
+      mode: "organize",
+      browsePath: null,
+      organizeDim: parseOrganizeDim(q.get("dim")),
+      organizeBucket: q.get("bucket"),
+    };
+  }
   if (segs === PATHS.library) {
     return { ...base, mode: "library", browsePath: null };
   }
   if (segs === PATHS.subscribe) {
     return { ...base, mode: "subscribe", browsePath: null };
   }
+  if (segs === PATHS.subscribed) {
+    return { ...base, mode: "subscribed", browsePath: null };
+  }
   if (segs === PATHS.created) {
     return { ...base, mode: "created", browsePath: null };
+  }
+  if (segs === PATHS.collect) {
+    return { ...base, mode: "collect", browsePath: null };
   }
   const promptCatMatch = segs.match(/^\/generate\/prompt\/([^/]+)$/);
   if (promptCatMatch) {
@@ -175,7 +214,10 @@ export function sameRoute(a: RouteState, b: RouteState): boolean {
     (a.tagFilter || "") === (b.tagFilter || "") &&
     (a.colorFilter || "") === (b.colorFilter || "") &&
     (a.mode !== "generate" || (a.generateView || "generate") === (b.generateView || "generate")) &&
-    (a.promptCategoryId || "") === (b.promptCategoryId || "")
+    (a.promptCategoryId || "") === (b.promptCategoryId || "") &&
+    (a.mode !== "organize" ||
+      ((a.organizeDim || "格式") === (b.organizeDim || "格式") &&
+        (a.organizeBucket || "") === (b.organizeBucket || "")))
   );
 }
 

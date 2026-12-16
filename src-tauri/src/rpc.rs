@@ -2,18 +2,19 @@
 //! 浏览器为主界面时走本机 18765；封装 App 后仍可走 Tauri invoke。
 
 use crate::browse::{
-    add_index_root, add_local_index_root, copy_into_hub, ensure_readable, ensure_under_kind,
-    hub_status, is_kind_virtual_root, item_from_path, linked_source_roots, list_browse_for_kind,
-    list_index_roots, list_local_index_roots, list_picker_dir as browse_list_picker_dir,
-    matching_index_root, parse_browse_kind, remove_index_root, remove_local_index_root,
-    root_for_kind, set_hub_root, virtual_root_for, ExternalItem, ExternalKind, ExternalListing,
-    HubCopyResult, HubStatus, IndexRoot, LocalIndexRoot,
+    add_index_root, add_local_index_root, clear_hub_root, copy_into_hub, ensure_readable,
+    ensure_under_kind, hub_status, is_kind_virtual_root, item_from_path, linked_source_roots,
+    list_browse_for_kind, list_index_roots, list_local_index_roots,
+    list_picker_dir as browse_list_picker_dir, matching_index_root, parse_browse_kind,
+    read_primary_source, remove_index_root, remove_local_index_root, root_for_kind, set_hub_root,
+    set_primary_source as write_primary_source, virtual_root_for, ExternalItem, ExternalKind,
+    ExternalListing, HubCopyResult, HubStatus, IndexRoot, LocalIndexRoot,
 };
 use crate::db;
 use crate::finder_tags::{self, FinderTag, FinderTagValue};
 use crate::library::{asset_abs_path, delete_asset, import_paths, library_info, AppState};
 use crate::models::{
-    Asset, CreatePromptPreset, CreateSource, Folder, GenerateRequest, GenJob, IngestImportRequest,
+    Asset, CreatePromptPreset, CreateSource, Folder, GenJob, GenerateRequest, IngestImportRequest,
     MinedPrompt, PromptCategory, PromptPreset, SearchQuery, Source, Tag, UpdateAssetMeta,
     UpdatePromptPreset,
 };
@@ -309,6 +310,12 @@ struct LimitArgs {
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
+struct UrlArgs {
+    url: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 struct CreatePromptPresetArgs {
     req: Option<CreatePromptPreset>,
 }
@@ -563,6 +570,10 @@ pub fn set_asset_tags(state: &AppState, asset_id: String, tags: Vec<String>) -> 
     db::set_asset_tags(&conn, &asset_id, &tags).map_err(|e| e.to_string())
 }
 
+pub fn organize_library(state: &AppState) -> Result<crate::organize::OrganizeResult, String> {
+    crate::organize::organize_library(state)
+}
+
 pub fn update_asset_meta(state: &AppState, meta: UpdateAssetMeta) -> Result<(), String> {
     if meta.asset_id.trim().is_empty() {
         return Err("assetId 为空".into());
@@ -645,7 +656,10 @@ pub fn search_assets(state: &AppState, query: SearchQuery) -> Result<Vec<Asset>,
     db::list_assets(&conn, query.folder_id.as_deref(), limit).map_err(|e| e.to_string())
 }
 
-pub fn import_url(state: &AppState, req: IngestImportRequest) -> Result<crate::models::ImportResult, String> {
+pub fn import_url(
+    state: &AppState,
+    req: IngestImportRequest,
+) -> Result<crate::models::ImportResult, String> {
     let inline = req
         .image_base64
         .as_deref()
@@ -711,6 +725,18 @@ pub fn set_hub_folder(path: String) -> Result<String, String> {
     Ok(bound.display().to_string())
 }
 
+pub fn clear_hub_folder() -> Result<(), String> {
+    clear_hub_root()
+}
+
+pub fn get_primary_source() -> String {
+    read_primary_source()
+}
+
+pub fn set_primary_source(path: String) -> Result<String, String> {
+    write_primary_source(&path)
+}
+
 pub fn copy_to_hub(paths: Vec<String>, dest_dir: Option<String>) -> Result<HubCopyResult, String> {
     copy_into_hub(paths, dest_dir)
 }
@@ -748,16 +774,26 @@ struct AllLinkedArgs {
     offset: Option<usize>,
 }
 
+fn marked_paths(state: &AppState, tag: &str) -> Vec<std::path::PathBuf> {
+    let Ok(conn) = state.open_db() else {
+        return Vec::new();
+    };
+    crate::db::list_path_mark_keys(&conn, tag)
+        .unwrap_or_default()
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
 pub fn list_all_linked_media(
+    state: &AppState,
     tag: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<ExternalListing, String> {
     let media_limit = limit.unwrap_or(72);
     let media_offset = offset.unwrap_or(0);
-    let tag = tag
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let tag = tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(tag) = tag {
         let t0 = std::time::Instant::now();
         let mut seen = std::collections::HashSet::new();
@@ -770,9 +806,8 @@ pub fn list_all_linked_media(
                 continue;
             };
             let scope = finder_tags::tag_scope_for(&safe);
-            let Ok(listing) =
-                finder_tags::list_by_finder_tag(&scope, &tag, 4000, 0, &root)
-            else {
+            let extra = marked_paths(state, &tag);
+            let Ok(listing) = finder_tags::list_by_finder_tag(&scope, &tag, 4000, 0, &root, &extra) else {
                 continue;
             };
             for item in listing.media {
@@ -808,10 +843,14 @@ pub fn list_all_linked_media(
             total_media: total,
         });
     }
-    Ok(crate::browse::list_all_linked_media(media_limit, media_offset))
+    Ok(crate::browse::list_all_linked_media(
+        media_limit,
+        media_offset,
+    ))
 }
 
 pub fn list_browse_by_tag(
+    state: &AppState,
     path: Option<String>,
     tag: String,
     limit: Option<usize>,
@@ -839,7 +878,8 @@ pub fn list_browse_by_tag(
                 continue;
             };
             let scope = finder_tags::tag_scope_for(&safe);
-            let Ok(listing) = finder_tags::list_by_finder_tag(&scope, &tag, 4000, 0, &p) else {
+            let extra = marked_paths(state, &tag);
+            let Ok(listing) = finder_tags::list_by_finder_tag(&scope, &tag, 4000, 0, &p, &extra) else {
                 continue;
             };
             media.extend(listing.media);
@@ -866,23 +906,39 @@ pub fn list_browse_by_tag(
         let scope = finder_tags::tag_scope_for(&safe);
         let scope = ensure_under_kind(&scope, &kind)?;
         let bound = matching_index_root(&kind, &safe).unwrap_or_else(|| safe.clone());
+        let extra = marked_paths(state, &tag);
         let mut listing =
-            finder_tags::list_by_finder_tag(&scope, &tag, media_limit, media_offset, &bound)?;
+            finder_tags::list_by_finder_tag(&scope, &tag, media_limit, media_offset, &bound, &extra)?;
         listing.root = virtual_root_for(&kind).to_string();
         return Ok(listing);
     }
     let scope = finder_tags::tag_scope_for(&safe);
     let scope = ensure_under_kind(&scope, &kind)?;
-    finder_tags::list_by_finder_tag(&scope, &tag, media_limit, media_offset, &root)
+    let extra = marked_paths(state, &tag);
+    finder_tags::list_by_finder_tag(&scope, &tag, media_limit, media_offset, &root, &extra)
 }
 
-pub fn get_finder_tags(path: String) -> Result<Vec<FinderTagValue>, String> {
+pub fn get_finder_tags(state: &AppState, path: String) -> Result<Vec<FinderTagValue>, String> {
     let p = PathBuf::from(&path);
     let safe = ensure_readable(&p)?;
-    finder_tags::get_path_tags(&safe)
+    let mut tags = finder_tags::get_path_tags(&safe).unwrap_or_default();
+    if let Ok(conn) = state.open_db() {
+        if let Ok(marks) = crate::db::list_path_marks_for_key(&conn, &safe.display().to_string()) {
+            for (name, color) in marks {
+                let color = u8::try_from(color).unwrap_or(0).min(7);
+                if let Some(existing) = tags.iter_mut().find(|t| t.name == name) {
+                    existing.color = color;
+                } else {
+                    tags.push(FinderTagValue { name, color });
+                }
+            }
+        }
+    }
+    Ok(tags)
 }
 
 pub fn apply_finder_tag(
+    state: &AppState,
     paths: Vec<String>,
     tag: String,
     color: Option<u8>,
@@ -902,10 +958,38 @@ pub fn apply_finder_tag(
             .map(|(_, c, _)| *c)
             .unwrap_or(0)
     });
-    finder_tags::ensure_and_apply(&paths, &tag, color, remove.unwrap_or(false))
+    let conn = state.open_db().map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let remove = remove.unwrap_or(false);
+    let mut ok = 0usize;
+    for raw in &paths {
+        let p = PathBuf::from(raw);
+        let safe = ensure_readable(&p)?;
+        let key = safe.display().to_string();
+        if remove {
+            crate::db::delete_path_mark(&conn, &key, &tag).map_err(|e| e.to_string())?;
+        } else {
+            crate::db::upsert_path_mark(&conn, &key, &tag, i64::from(color), &now)
+                .map_err(|e| e.to_string())?;
+        }
+        ok += 1;
+    }
+    log::info!(
+        target: "inspirex",
+        "path_mark_apply tag={} remove={} files={} ok={}",
+        tag,
+        remove,
+        paths.len(),
+        ok
+    );
+    Ok(ok)
 }
 
-pub fn get_image_thumb(state: &AppState, path: String, max_side: Option<u32>) -> Result<String, String> {
+pub fn get_image_thumb(
+    state: &AppState,
+    path: String,
+    max_side: Option<u32>,
+) -> Result<String, String> {
     let p = PathBuf::from(&path);
     let _ = ensure_readable(&p)?;
     log::info!(
@@ -915,7 +999,7 @@ pub fn get_image_thumb(state: &AppState, path: String, max_side: Option<u32>) ->
         crate::pipeline::is_video(&p),
         max_side.unwrap_or(240)
     );
-    let thumb = crate::thumb::ensure_image_thumb(&p, &state.library_path, max_side.unwrap_or(240))?;
+    let thumb = crate::thumb::ensure_image_thumb(&p, &state.thumb_root(), max_side.unwrap_or(240))?;
     Ok(thumb.display().to_string())
 }
 
@@ -931,7 +1015,11 @@ pub fn delete_source(state: &AppState, source_id: String) -> Result<bool, String
     Ok(ok)
 }
 
-pub fn set_source_enabled(state: &AppState, source_id: String, enabled: bool) -> Result<(), String> {
+pub fn set_source_enabled(
+    state: &AppState,
+    source_id: String,
+    enabled: bool,
+) -> Result<(), String> {
     let conn = state.open_db().map_err(|e| e.to_string())?;
     db::set_source_enabled(&conn, &source_id, enabled).map_err(|e| e.to_string())?;
     log::info!(
@@ -943,7 +1031,10 @@ pub fn set_source_enabled(state: &AppState, source_id: String, enabled: bool) ->
     Ok(())
 }
 
-pub fn pull_source(state: &AppState, source_id: String) -> Result<crate::models::ImportResult, String> {
+pub fn pull_source(
+    state: &AppState,
+    source_id: String,
+) -> Result<crate::models::ImportResult, String> {
     crate::subscribe::pull_source(state, &source_id)
 }
 
@@ -981,7 +1072,10 @@ fn normalize_image_path(path: Option<String>) -> Option<String> {
     path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn normalize_category_id(conn: &rusqlite::Connection, id: Option<String>) -> Result<Option<String>, String> {
+fn normalize_category_id(
+    conn: &rusqlite::Connection,
+    id: Option<String>,
+) -> Result<Option<String>, String> {
     let id = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let Some(id) = id else {
         return Ok(None);
@@ -1004,7 +1098,10 @@ pub fn mine_prompt_from_image(state: &AppState, path: String) -> Result<MinedPro
     crate::promptmine::mine_from_image(state, path)
 }
 
-pub fn create_prompt_preset(state: &AppState, req: CreatePromptPreset) -> Result<PromptPreset, String> {
+pub fn create_prompt_preset(
+    state: &AppState,
+    req: CreatePromptPreset,
+) -> Result<PromptPreset, String> {
     let (name, body) = normalize_preset(&req.name, &req.body)?;
     let conn = state.open_db().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().to_rfc3339();
@@ -1030,7 +1127,10 @@ pub fn create_prompt_preset(state: &AppState, req: CreatePromptPreset) -> Result
     Ok(preset)
 }
 
-pub fn update_prompt_preset(state: &AppState, req: UpdatePromptPreset) -> Result<PromptPreset, String> {
+pub fn update_prompt_preset(
+    state: &AppState,
+    req: UpdatePromptPreset,
+) -> Result<PromptPreset, String> {
     let id = req.id.trim();
     if id.is_empty() {
         return Err("preset_id 不能为空".into());
@@ -1163,7 +1263,13 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         "get_library_info" => json_ok(library_info(state)?),
         "list_assets" => {
             let a: ListAssetsArgs = parse(&args)?;
-            json_ok(list_assets(state, a.folder_id, a.source_kind, a.source_ref, a.limit)?)
+            json_ok(list_assets(
+                state,
+                a.folder_id,
+                a.source_kind,
+                a.source_ref,
+                a.limit,
+            )?)
         }
         "list_folders" => json_ok(list_folders(state)?),
         "create_folder" => {
@@ -1184,7 +1290,12 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         }
         "remove_from_folder" => {
             let a: FolderItemsArgs = parse(&args)?;
-            json_ok(remove_from_folder(state, a.folder_id, a.asset_ids, a.paths)?)
+            json_ok(remove_from_folder(
+                state,
+                a.folder_id,
+                a.asset_ids,
+                a.paths,
+            )?)
         }
         "list_tags" => json_ok(list_tags(state)?),
         "create_tag" => {
@@ -1196,6 +1307,7 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             set_asset_tags(state, a.asset_id, a.tags)?;
             Ok(Value::Null)
         }
+        "organize_library" => json_ok(organize_library(state)?),
         "import_files" => {
             let a: ImportFilesArgs = parse(&args)?;
             json_ok(import_paths(state, a.paths, a.folder_id)?)
@@ -1207,7 +1319,11 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         }
         "delete_asset_cmd" => {
             let a: DeleteAssetArgs = parse(&args)?;
-            json_ok(delete_asset(state, &a.asset_id, a.delete_files.unwrap_or(true))?)
+            json_ok(delete_asset(
+                state,
+                &a.asset_id,
+                a.delete_files.unwrap_or(true),
+            )?)
         }
         "update_asset_meta" => {
             let a: MetaArgs = parse(&args)?;
@@ -1254,6 +1370,15 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             let a: PathArgs = parse(&args)?;
             json_ok(set_hub_folder(a.path)?)
         }
+        "clear_hub_folder" => {
+            clear_hub_folder()?;
+            Ok(Value::Null)
+        }
+        "get_primary_source" => json_ok(get_primary_source()),
+        "set_primary_source" => {
+            let a: PathArgs = parse(&args)?;
+            json_ok(set_primary_source(a.path)?)
+        }
         "copy_to_hub" => {
             let a: CopyHubArgs = parse(&args)?;
             json_ok(copy_to_hub(a.paths, a.dest_dir)?)
@@ -1262,7 +1387,7 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             let a: BrowseDirArgs = parse(&args)?;
             let listing = list_browse_dir(a.path, a.limit, a.offset, a.kind)?;
             crate::thumb::spawn_warmup(
-                state.library_path.clone(),
+                state.thumb_root(),
                 listing.media.iter().map(|m| m.path.clone()).collect(),
                 240,
             );
@@ -1275,9 +1400,9 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         "list_finder_tags" => json_ok(list_finder_tags()),
         "list_browse_by_tag" => {
             let a: BrowseByTagArgs = parse(&args)?;
-            let listing = list_browse_by_tag(a.path, a.tag, a.limit, a.offset, a.kind)?;
+            let listing = list_browse_by_tag(state, a.path, a.tag, a.limit, a.offset, a.kind)?;
             crate::thumb::spawn_warmup(
-                state.library_path.clone(),
+                state.thumb_root(),
                 listing.media.iter().map(|m| m.path.clone()).collect(),
                 240,
             );
@@ -1285,9 +1410,9 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         }
         "list_all_linked_media" => {
             let a: AllLinkedArgs = parse(&args)?;
-            let listing = list_all_linked_media(a.tag, a.limit, a.offset)?;
+            let listing = list_all_linked_media(state, a.tag, a.limit, a.offset)?;
             crate::thumb::spawn_warmup(
-                state.library_path.clone(),
+                state.thumb_root(),
                 listing.media.iter().map(|m| m.path.clone()).collect(),
                 240,
             );
@@ -1295,11 +1420,15 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         }
         "get_finder_tags" => {
             let a: PathArgs = parse(&args)?;
-            json_ok(get_finder_tags(a.path)?)
+            json_ok(get_finder_tags(state, a.path)?)
         }
         "apply_finder_tag" => {
             let a: ApplyFinderTagArgs = parse(&args)?;
-            json_ok(apply_finder_tag(a.paths, a.tag, a.color, a.remove)?)
+            json_ok(apply_finder_tag(state, a.paths, a.tag, a.color, a.remove)?)
+        }
+        "set_thumb_root" => {
+            let a: PathArgs = parse(&args)?;
+            json_ok(crate::library::set_thumb_root(state, &a.path)?)
         }
         "get_image_thumb" => {
             let a: ThumbArgs = parse(&args)?;
@@ -1308,7 +1437,10 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         "list_sources" => json_ok(list_sources(state)?),
         "create_source" => {
             let a: CreateSourceArgs = parse(&args)?;
-            json_ok(crate::subscribe::create_source(state, a.req.unwrap_or_default())?)
+            json_ok(crate::subscribe::create_source(
+                state,
+                a.req.unwrap_or_default(),
+            )?)
         }
         "delete_source" => {
             let a: SourceIdArgs = parse(&args)?;
@@ -1376,6 +1508,14 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             json_ok(sync_vprompt_prompts(state, a.root.or(a.path))?)
         }
         "get_ai_settings" => json_ok(get_ai_settings(state)),
+        "list_collects" => {
+            let a: LimitArgs = parse(&args)?;
+            json_ok(crate::collect::list_collects(state, a.limit)?)
+        }
+        "collect_url" => {
+            let a: UrlArgs = parse(&args)?;
+            json_ok(crate::collect::collect_url(state, &a.url)?)
+        }
         "set_ai_settings" => {
             let a: crate::aisettings::AiServicesPatch = parse(&args)?;
             json_ok(set_ai_settings(state, a)?)
@@ -1439,12 +1579,7 @@ mod tests {
             json!({"req": {"id": id.clone(), "name": "静物", "body": "暖色陶罐", "imagePath": "/tmp/b.jpg"}}),
         )
         .unwrap();
-        let ok = dispatch(
-            &state,
-            "delete_prompt_preset",
-            json!({"presetId": id}),
-        )
-        .unwrap();
+        let ok = dispatch(&state, "delete_prompt_preset", json!({"presetId": id})).unwrap();
         assert_eq!(ok, serde_json::json!(true));
         let empty = dispatch(&state, "list_prompt_presets", json!({})).unwrap();
         assert!(empty.as_array().unwrap().is_empty());
@@ -1455,12 +1590,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_test(dir.path().to_path_buf());
         state.ensure_dirs().unwrap();
-        let cat = dispatch(
-            &state,
-            "create_prompt_category",
-            json!({"name": "静物"}),
-        )
-        .unwrap();
+        let cat = dispatch(&state, "create_prompt_category", json!({"name": "静物"})).unwrap();
         assert_eq!(cat["name"], "静物");
         let cat_id = cat["id"].as_str().unwrap().to_string();
         let created = dispatch(

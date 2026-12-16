@@ -1,6 +1,7 @@
 mod aisettings;
 mod browse;
 mod clip;
+mod collect;
 mod commands;
 mod db;
 mod finder_tags;
@@ -8,6 +9,7 @@ mod imagegen;
 mod ingest;
 mod library;
 mod models;
+mod organize;
 mod pipeline;
 mod promptmine;
 mod rpc;
@@ -88,8 +90,9 @@ pub fn run() {
     match state.open_db() {
         Ok(_) => log::info!(
             target: "inspirex",
-            "library ready path={} mock={} model={} image_gen={} volume_indexes={} local_indexes={} browse_hub={} ingest=:{}",
+            "library ready path={} thumb_root={} mock={} model={} image_gen={} volume_indexes={} local_indexes={} browse_hub={} ingest=:{}",
             state.library_path.display(),
+            state.thumb_root().display(),
             state.ai_mock_mode,
             state.clip.model_name(),
             crate::imagegen::effective_provider(&state),
@@ -144,6 +147,7 @@ pub fn run() {
             commands::list_tags,
             commands::create_tag,
             commands::set_asset_tags,
+            commands::organize_library,
             commands::import_files,
             commands::import_url,
             commands::delete_asset_cmd,
@@ -160,6 +164,9 @@ pub fn run() {
             commands::remove_local_root,
             commands::get_hub_status,
             commands::set_hub_folder,
+            commands::clear_hub_folder,
+            commands::get_primary_source,
+            commands::set_primary_source,
             commands::copy_to_hub,
             commands::list_browse_dir,
             commands::list_picker_dir,
@@ -168,6 +175,7 @@ pub fn run() {
             commands::list_all_linked_media,
             commands::get_finder_tags,
             commands::apply_finder_tag,
+            commands::set_thumb_root,
             commands::get_image_thumb,
             commands::list_sources,
             commands::create_source,
@@ -189,6 +197,8 @@ pub fn run() {
             commands::get_vprompt_status,
             commands::set_vprompt_store_root,
             commands::sync_vprompt_prompts,
+            commands::list_collects,
+            commands::collect_url,
             commands::get_ai_settings,
             commands::set_ai_settings,
         ])
@@ -214,10 +224,7 @@ mod tests {
     fn native_window_follows_env_with_on_by_default() {
         let prev = std::env::var("INSPIREX_SHOW_WINDOW").ok();
         std::env::remove_var("INSPIREX_SHOW_WINDOW");
-        assert!(
-            super::show_native_window(),
-            "直接启动应显示原生窗口"
-        );
+        assert!(super::show_native_window(), "直接启动应显示原生窗口");
         std::env::set_var("INSPIREX_SHOW_WINDOW", "false");
         assert!(!super::show_native_window());
         std::env::set_var("INSPIREX_SHOW_WINDOW", "true");

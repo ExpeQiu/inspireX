@@ -8,16 +8,29 @@ const PATHS = {
   local: "/local",
   hub: "/hub",
   subscribe: "/subscribe",
+  subscribed: "/subscribed",
   created: "/created",
   generate: "/generate",
   generatePrompt: "/generate/prompt",
   generateCreated: "/generate/created",
+  collect: "/collect",
   settings: "/settings",
+  organize: "/organize",
 };
+
+const ORGANIZE_DIMS = ["主体", "来源", "媒体类型", "格式", "画幅", "形态", "色系"];
+
+function parseOrganizeDim(raw) {
+  if (raw && ORGANIZE_DIMS.includes(raw)) return raw;
+  return "格式";
+}
 
 function appModule(mode) {
   if (mode === "generate") return "generate";
   if (mode === "settings") return "settings";
+  if (mode === "organize") return "organize";
+  if (mode === "collect") return "collect";
+  if (mode === "subscribe") return "subscribe";
   return "library";
 }
 
@@ -47,6 +60,10 @@ function queryOf(state) {
   }
   if (state.tagFilter) q.set("tag", state.tagFilter);
   if (state.mode === "library" && state.colorFilter) q.set("color", state.colorFilter);
+  if (state.mode === "organize") {
+    if (state.organizeDim && state.organizeDim !== "格式") q.set("dim", state.organizeDim);
+    if (state.organizeBucket) q.set("bucket", state.organizeBucket);
+  }
   const s = q.toString();
   return s ? `?${s}` : "";
 }
@@ -56,9 +73,12 @@ function toHref(state) {
   if (state.viewFolderId) {
     return `${folderPath(state.viewFolderId)}${queryOf({ ...state, mode: "library" })}`;
   }
+  if (state.mode === "organize") return `${PATHS.organize}${queryOf(state)}`;
   if (state.mode === "library") return `${PATHS.library}${queryOf(state)}`;
   if (state.mode === "subscribe") return `${PATHS.subscribe}${queryOf(state)}`;
+  if (state.mode === "subscribed") return `${PATHS.subscribed}${queryOf(state)}`;
   if (state.mode === "created") return `${PATHS.created}${queryOf(state)}`;
+  if (state.mode === "collect") return `${PATHS.collect}${queryOf(state)}`;
   if (state.mode === "generate") {
     if (state.generateView === "prompt") {
       if (state.promptCategoryId) {
@@ -89,6 +109,8 @@ function parseAppUrl(pathname, search) {
     colorFilter,
     generateView: "generate",
     promptCategoryId: null,
+    organizeDim: "格式",
+    organizeBucket: null,
   };
   const folderMatch = segs.match(/^\/folders\/([^/]+)$/);
   if (folderMatch) {
@@ -99,9 +121,20 @@ function parseAppUrl(pathname, search) {
       browsePath: null,
     };
   }
+  if (segs === PATHS.organize) {
+    return {
+      ...base,
+      mode: "organize",
+      browsePath: null,
+      organizeDim: parseOrganizeDim(q.get("dim")),
+      organizeBucket: q.get("bucket"),
+    };
+  }
   if (segs === PATHS.library) return { ...base, mode: "library", browsePath: null };
   if (segs === PATHS.subscribe) return { ...base, mode: "subscribe", browsePath: null };
+  if (segs === PATHS.subscribed) return { ...base, mode: "subscribed", browsePath: null };
   if (segs === PATHS.created) return { ...base, mode: "created", browsePath: null };
+  if (segs === PATHS.collect) return { ...base, mode: "collect", browsePath: null };
   const promptCatMatch = segs.match(/^\/generate\/prompt\/([^/]+)$/);
   if (promptCatMatch) {
     return {
@@ -134,7 +167,10 @@ function sameRoute(a, b) {
     (a.tagFilter || "") === (b.tagFilter || "") &&
     (a.colorFilter || "") === (b.colorFilter || "") &&
     (a.mode !== "generate" || (a.generateView || "generate") === (b.generateView || "generate")) &&
-    (a.promptCategoryId || "") === (b.promptCategoryId || "")
+    (a.promptCategoryId || "") === (b.promptCategoryId || "") &&
+    (a.mode !== "organize" ||
+      ((a.organizeDim || "格式") === (b.organizeDim || "格式") &&
+        (a.organizeBucket || "") === (b.organizeBucket || "")))
   );
 }
 
@@ -160,6 +196,7 @@ const cases = [
   [{ ...empty, mode: "browse", browseKind: "local" }, "/local"],
   [{ ...empty, mode: "browse", browseKind: "hub" }, "/hub"],
   [{ ...empty, mode: "subscribe" }, "/subscribe"],
+  [{ ...empty, mode: "subscribed" }, "/subscribed"],
   [{ ...empty, mode: "created" }, "/created"],
   [{ ...empty, mode: "generate", generateView: "generate" }, "/generate"],
   [{ ...empty, mode: "generate", generateView: "prompt" }, "/generate/prompt"],
@@ -168,6 +205,7 @@ const cases = [
     "/generate/prompt/cat1",
   ],
   [{ ...empty, mode: "generate", generateView: "created" }, "/generate/created"],
+  [{ ...empty, mode: "collect" }, "/collect"],
   [{ ...empty, mode: "settings" }, "/settings"],
   [{ ...empty, mode: "library", viewFolderId: "abc" }, "/folders/abc"],
   [
@@ -175,6 +213,11 @@ const cases = [
     "/local?path=%2FUsers%2Fme%2FPictures",
   ],
   [{ ...empty, mode: "library", tagFilter: "红" }, "/library?tag=%E7%BA%A2"],
+  [{ ...empty, mode: "organize" }, "/organize"],
+  [
+    { ...empty, mode: "organize", organizeDim: "画幅", organizeBucket: "竖图" },
+    "/organize?dim=%E7%94%BB%E5%B9%85&bucket=%E7%AB%96%E5%9B%BE",
+  ],
 ];
 
 for (const [state, href] of cases) {
@@ -197,8 +240,12 @@ if (toHref({ ...empty, browsePath: "inspirex://volumes" }) !== "/volumes") {
 }
 
 if (appModule("generate") !== "generate") fail("generate 应属 AI 生图模块");
+if (appModule("collect") !== "collect") fail("collect 应属收藏模块");
+if (appModule("subscribe") !== "subscribe") fail("subscribe 应属订阅配置");
+if (appModule("organize") !== "organize") fail("organize 应属整理");
+if (appModule("collect") !== "collect") fail("collect 应属收藏");
 if (appModule("settings") !== "settings") fail("settings 应属设置");
-for (const m of ["browse", "library", "subscribe", "created"]) {
+for (const m of ["browse", "library", "subscribed", "created"]) {
   if (appModule(m) !== "library") fail(`${m} 应属素材管理`);
 }
 if (parseAppHref("/library?tag=%E7%BA%A2").tagFilter !== "红") {

@@ -10,7 +10,8 @@ use crate::browse::{
 use crate::db;
 use crate::library::{create_folder, import_from_url, import_paths, library_info, AppState};
 use crate::models::{
-    IngestCreateFolderRequest, IngestImportBatchRequest, IngestImportPathsRequest, IngestImportRequest,
+    IngestCreateFolderRequest, IngestImportBatchRequest, IngestImportPathsRequest,
+    IngestImportRequest,
 };
 use crate::pipeline::guess_mime;
 use std::fs::File;
@@ -85,612 +86,591 @@ fn spawn_ingest_pool(n: usize) -> mpsc::SyncSender<Box<dyn FnOnce() + Send>> {
 
 fn warmup_listing(state: &AppState, listing: &crate::browse::ExternalListing) {
     let paths: Vec<String> = listing.media.iter().map(|m| m.path.clone()).collect();
-    crate::thumb::spawn_warmup(state.library_path.clone(), paths, 240);
+    crate::thumb::spawn_warmup(state.thumb_root(), paths, 240);
 }
 
 fn handle_request(state: Arc<AppState>, mut request: tiny_http::Request) {
+    let method = request.method().clone();
+    let url = request.url().to_string();
+    let path = url.split('?').next().unwrap_or(&url);
 
-                let method = request.method().clone();
-                let url = request.url().to_string();
-                let path = url.split('?').next().unwrap_or(&url);
+    // CORS preflight
+    if method == Method::Options {
+        let _ = request.respond(cors_empty(StatusCode(204)));
+        return;
+    }
 
-                // CORS preflight
-                if method == Method::Options {
-                    let _ = request.respond(cors_empty(StatusCode(204)));
-                    return;
+    if path == "/health" && method == Method::Get {
+        let body = r#"{"ok":true,"service":"inspirex-ingest"}"#;
+        let _ = request.respond(cors_json(StatusCode(200), body));
+        return;
+    }
+
+    if path == "/v1/browse/root" && method == Method::Get {
+        let kind = parse_browse_kind(query_param(&url, "kind").as_deref());
+        let root = root_for_kind(kind);
+        log::info!(
+            target: "inspirex",
+            "http_browse_root kind={} root={}",
+            kind,
+            root.display()
+        );
+        let body = serde_json::to_string(&root.display().to_string())
+            .unwrap_or_else(|_| "\"/Volumes\"".into());
+        let _ = request.respond(cors_json(StatusCode(200), &body));
+        return;
+    }
+
+    if path == "/v1/browse/list" && method == Method::Get {
+        let kind = parse_browse_kind(query_param(&url, "kind").as_deref()).to_string();
+        let target = query_param(&url, "path")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let path_log = target
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let limit = query_param(&url, "limit")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(72usize);
+        let offset = query_param(&url, "offset")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0usize);
+        match list_browse_for_kind(target, &kind, limit, offset) {
+            Ok(listing) => match serde_json::to_string(&listing) {
+                Ok(body) => {
+                    warmup_listing(&state, &listing);
+                    let _ = request.respond(cors_json(StatusCode(200), &body));
                 }
-
-                if path == "/health" && method == Method::Get {
-                    let body = r#"{"ok":true,"service":"inspirex-ingest"}"#;
-                    let _ = request.respond(cors_json(StatusCode(200), body));
-                    return;
+                Err(e) => {
+                    let _ = request.respond(cors_json(StatusCode(500), &json_err(&e.to_string())));
                 }
+            },
+            Err(e) => {
+                log::warn!(
+                    target: "inspirex",
+                    "http_browse_list_fail path={} err={}",
+                    path_log,
+                    e
+                );
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
 
-                if path == "/v1/browse/root" && method == Method::Get {
-                    let kind = parse_browse_kind(query_param(&url, "kind").as_deref());
-                    let root = root_for_kind(kind);
+    if path == "/v1/browse/index-roots" && method == Method::Get {
+        let kind = parse_browse_kind(query_param(&url, "kind").as_deref());
+        let list = list_index_roots(kind);
+        let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+        let _ = request.respond(cors_json(StatusCode(200), &body));
+        return;
+    }
+
+    if path == "/v1/browse/index-roots" && method == Method::Post {
+        match read_json::<serde_json::Value>(&mut request) {
+            Ok(v) => {
+                let kind = parse_browse_kind(v.get("kind").and_then(|x| x.as_str()));
+                let raw = v
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                match add_index_root(kind, &PathBuf::from(raw)) {
+                    Ok(list) => {
+                        let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                        let _ = request.respond(cors_json(StatusCode(200), &body));
+                    }
+                    Err(e) => {
+                        let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/browse/index-roots/remove" && method == Method::Post {
+        match read_json::<serde_json::Value>(&mut request) {
+            Ok(v) => {
+                let kind = parse_browse_kind(v.get("kind").and_then(|x| x.as_str()));
+                let raw = v
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                match remove_index_root(kind, &PathBuf::from(raw)) {
+                    Ok(list) => {
+                        let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                        let _ = request.respond(cors_json(StatusCode(200), &body));
+                    }
+                    Err(e) => {
+                        let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/browse/local-roots" && method == Method::Get {
+        let list = list_local_index_roots();
+        let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+        let _ = request.respond(cors_json(StatusCode(200), &body));
+        return;
+    }
+
+    if path == "/v1/browse/local-roots" && method == Method::Post {
+        match read_json::<serde_json::Value>(&mut request) {
+            Ok(v) => {
+                let raw = v
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                match add_local_index_root(&PathBuf::from(raw)) {
+                    Ok(list) => {
+                        let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                        let _ = request.respond(cors_json(StatusCode(200), &body));
+                    }
+                    Err(e) => {
+                        let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/browse/local-roots/remove" && method == Method::Post {
+        match read_json::<serde_json::Value>(&mut request) {
+            Ok(v) => {
+                let raw = v
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                match remove_local_index_root(&PathBuf::from(raw)) {
+                    Ok(list) => {
+                        let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                        let _ = request.respond(cors_json(StatusCode(200), &body));
+                    }
+                    Err(e) => {
+                        let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/browse/by-tag" && method == Method::Get {
+        let Some(tag) = query_param(&url, "tag").filter(|s| !s.trim().is_empty()) else {
+            let _ = request.respond(cors_json(StatusCode(400), &json_err("tag required")));
+            return;
+        };
+        let kind = parse_browse_kind(query_param(&url, "kind").as_deref()).to_string();
+        let root = root_for_kind(&kind);
+        let target = query_param(&url, "path")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.clone());
+        let limit = query_param(&url, "limit")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(72usize);
+        let offset = query_param(&url, "offset")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0usize);
+        match ensure_under_kind(&target, &kind).and_then(|safe| {
+            let scope = crate::finder_tags::tag_scope_for(&safe);
+            let scope = ensure_under_kind(&scope, &kind)?;
+            let extra = state
+                .open_db()
+                .ok()
+                .and_then(|conn| crate::db::list_path_mark_keys(&conn, &tag).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>();
+            crate::finder_tags::list_by_finder_tag(&scope, &tag, limit, offset, &root, &extra)
+        }) {
+            Ok(listing) => match serde_json::to_string(&listing) {
+                Ok(body) => {
+                    warmup_listing(&state, &listing);
+                    let _ = request.respond(cors_json(StatusCode(200), &body));
+                }
+                Err(e) => {
+                    let _ = request.respond(cors_json(StatusCode(500), &json_err(&e.to_string())));
+                }
+            },
+            Err(e) => {
+                log::warn!(
+                    target: "inspirex",
+                    "http_browse_by_tag_fail tag={} path={} err={}",
+                    tag,
+                    target.display(),
+                    e
+                );
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/browse/thumb" && method == Method::Get {
+        let Some(raw) = query_param(&url, "path") else {
+            let _ = request.respond(cors_json(StatusCode(400), &json_err("path required")));
+            return;
+        };
+        let side = query_param(&url, "maxSide")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(240u32);
+        let p = PathBuf::from(&raw);
+        match ensure_readable(&p)
+            .and_then(|safe| crate::thumb::ensure_image_thumb(&safe, &state.thumb_root(), side))
+        {
+            Ok(thumb) => respond_media(request, &thumb, true),
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/browse/file" && method == Method::Get {
+        let Some(raw) = query_param(&url, "path") else {
+            let _ = request.respond(cors_json(StatusCode(400), &json_err("path required")));
+            return;
+        };
+        match allow_read_path(&state, Path::new(&raw)) {
+            Ok(safe) => respond_media(request, &safe, is_immutable_media(&safe)),
+            Err(e) => {
+                log::warn!(
+                    target: "inspirex",
+                    "browse_file_deny path={} err={}",
+                    raw,
+                    e
+                );
+                let _ = request.respond(cors_json(StatusCode(403), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/invoke" && method == Method::Post {
+        match read_json::<crate::models::InvokeRequest>(&mut request) {
+            Ok(req) => {
+                let cmd = req.cmd.trim().to_string();
+                log::info!(target: "inspirex", "http_invoke cmd={}", cmd);
+                match crate::rpc::dispatch(&state, &cmd, req.args) {
+                    Ok(v) => {
+                        let body = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+                        let _ = request.respond(cors_json(StatusCode(200), &body));
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            target: "inspirex",
+                            "http_invoke_fail cmd={} err={}",
+                            cmd,
+                            e
+                        );
+                        let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/library/info" && method == Method::Get {
+        match library_info(&state) {
+            Ok(info) => {
+                let body = serde_json::to_string(&info).unwrap_or_else(|_| "{}".into());
+                let _ = request.respond(cors_json(StatusCode(200), &body));
+            }
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(500), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/folders" && method == Method::Get {
+        match state.open_db().and_then(|c| db::list_folders(&c)) {
+            Ok(list) => {
+                let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                let _ = request.respond(cors_json(StatusCode(200), &body));
+            }
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(500), &json_err(&e.to_string())));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/folders" && method == Method::Post {
+        match read_json::<IngestCreateFolderRequest>(&mut request) {
+            Ok(req) => match create_folder(&state, req.name, req.parent_id) {
+                Ok(folder) => {
+                    let body = serde_json::to_string(&folder).unwrap_or_else(|_| "{}".into());
+                    let _ = request.respond(cors_json(StatusCode(200), &body));
+                }
+                Err(e) => {
+                    let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+                }
+            },
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/tags" && method == Method::Get {
+        match state.open_db().and_then(|c| db::list_tags(&c)) {
+            Ok(list) => {
+                let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                let _ = request.respond(cors_json(StatusCode(200), &body));
+            }
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(500), &json_err(&e.to_string())));
+            }
+        }
+        return;
+    }
+
+    if path == "/v1/import/paths" && method == Method::Post {
+        match read_json::<IngestImportPathsRequest>(&mut request) {
+            Ok(req) => {
+                let paths: Vec<String> = req
+                    .paths
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(50)
+                    .collect();
+                if paths.is_empty() {
+                    let _ =
+                        request.respond(cors_json(StatusCode(400), &json_err("paths required")));
+                } else {
                     log::info!(
                         target: "inspirex",
-                        "http_browse_root kind={} root={}",
-                        kind,
-                        root.display()
+                        "http_import_paths count={} folder={:?}",
+                        paths.len(),
+                        req.folder_id
                     );
-                    let body = serde_json::to_string(&root.display().to_string())
-                        .unwrap_or_else(|_| "\"/Volumes\"".into());
-                    let _ = request.respond(cors_json(StatusCode(200), &body));
-                    return;
-                }
-
-                if path == "/v1/browse/list" && method == Method::Get {
-                    let kind = parse_browse_kind(query_param(&url, "kind").as_deref()).to_string();
-                    let target = query_param(&url, "path")
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from);
-                    let path_log = target
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default();
-                    let limit = query_param(&url, "limit")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(72usize);
-                    let offset = query_param(&url, "offset")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0usize);
-                    match list_browse_for_kind(target, &kind, limit, offset) {
-                        Ok(listing) => match serde_json::to_string(&listing) {
-                            Ok(body) => {
-                                warmup_listing(&state, &listing);
-                                let _ = request.respond(cors_json(StatusCode(200), &body));
-                            }
-                            Err(e) => {
-                                let _ = request.respond(cors_json(
-                                    StatusCode(500),
-                                    &json_err(&e.to_string()),
-                                ));
-                            }
-                        },
-                        Err(e) => {
-                            log::warn!(
-                                target: "inspirex",
-                                "http_browse_list_fail path={} err={}",
-                                path_log,
-                                e
-                            );
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/browse/index-roots" && method == Method::Get {
-                    let kind = parse_browse_kind(query_param(&url, "kind").as_deref());
-                    let list = list_index_roots(kind);
-                    let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                    let _ = request.respond(cors_json(StatusCode(200), &body));
-                    return;
-                }
-
-                if path == "/v1/browse/index-roots" && method == Method::Post {
-                    match read_json::<serde_json::Value>(&mut request) {
-                        Ok(v) => {
-                            let kind = parse_browse_kind(v.get("kind").and_then(|x| x.as_str()));
-                            let raw = v
-                                .get("path")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            match add_index_root(kind, &PathBuf::from(raw)) {
-                                Ok(list) => {
-                                    let body =
-                                        serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                                    let _ = request.respond(cors_json(StatusCode(200), &body));
-                                }
-                                Err(e) => {
-                                    let _ = request
-                                        .respond(cors_json(StatusCode(400), &json_err(&e)));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/browse/index-roots/remove" && method == Method::Post {
-                    match read_json::<serde_json::Value>(&mut request) {
-                        Ok(v) => {
-                            let kind = parse_browse_kind(v.get("kind").and_then(|x| x.as_str()));
-                            let raw = v
-                                .get("path")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            match remove_index_root(kind, &PathBuf::from(raw)) {
-                                Ok(list) => {
-                                    let body =
-                                        serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                                    let _ = request.respond(cors_json(StatusCode(200), &body));
-                                }
-                                Err(e) => {
-                                    let _ = request
-                                        .respond(cors_json(StatusCode(400), &json_err(&e)));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/browse/local-roots" && method == Method::Get {
-                    let list = list_local_index_roots();
-                    let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                    let _ = request.respond(cors_json(StatusCode(200), &body));
-                    return;
-                }
-
-                if path == "/v1/browse/local-roots" && method == Method::Post {
-                    match read_json::<serde_json::Value>(&mut request) {
-                        Ok(v) => {
-                            let raw = v
-                                .get("path")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            match add_local_index_root(&PathBuf::from(raw)) {
-                                Ok(list) => {
-                                    let body =
-                                        serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                                    let _ = request.respond(cors_json(StatusCode(200), &body));
-                                }
-                                Err(e) => {
-                                    let _ = request
-                                        .respond(cors_json(StatusCode(400), &json_err(&e)));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/browse/local-roots/remove" && method == Method::Post {
-                    match read_json::<serde_json::Value>(&mut request) {
-                        Ok(v) => {
-                            let raw = v
-                                .get("path")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            match remove_local_index_root(&PathBuf::from(raw)) {
-                                Ok(list) => {
-                                    let body =
-                                        serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                                    let _ = request.respond(cors_json(StatusCode(200), &body));
-                                }
-                                Err(e) => {
-                                    let _ = request
-                                        .respond(cors_json(StatusCode(400), &json_err(&e)));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/browse/by-tag" && method == Method::Get {
-                    let Some(tag) = query_param(&url, "tag").filter(|s| !s.trim().is_empty()) else {
-                        let _ = request.respond(cors_json(
-                            StatusCode(400),
-                            &json_err("tag required"),
-                        ));
-                        return;
-                    };
-                    let kind = parse_browse_kind(query_param(&url, "kind").as_deref()).to_string();
-                    let root = root_for_kind(&kind);
-                    let target = query_param(&url, "path")
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| root.clone());
-                    let limit = query_param(&url, "limit")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(72usize);
-                    let offset = query_param(&url, "offset")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0usize);
-                    match ensure_under_kind(&target, &kind).and_then(|safe| {
-                        let scope = crate::finder_tags::tag_scope_for(&safe);
-                        let scope = ensure_under_kind(&scope, &kind)?;
-                        crate::finder_tags::list_by_finder_tag(&scope, &tag, limit, offset, &root)
-                    }) {
-                        Ok(listing) => match serde_json::to_string(&listing) {
-                            Ok(body) => {
-                                warmup_listing(&state, &listing);
-                                let _ = request.respond(cors_json(StatusCode(200), &body));
-                            }
-                            Err(e) => {
-                                let _ = request.respond(cors_json(
-                                    StatusCode(500),
-                                    &json_err(&e.to_string()),
-                                ));
-                            }
-                        },
-                        Err(e) => {
-                            log::warn!(
-                                target: "inspirex",
-                                "http_browse_by_tag_fail tag={} path={} err={}",
-                                tag,
-                                target.display(),
-                                e
-                            );
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/browse/thumb" && method == Method::Get {
-                    let Some(raw) = query_param(&url, "path") else {
-                        let _ = request.respond(cors_json(
-                            StatusCode(400),
-                            &json_err("path required"),
-                        ));
-                        return;
-                    };
-                    let side = query_param(&url, "maxSide")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(240u32);
-                    let p = PathBuf::from(&raw);
-                    match ensure_readable(&p).and_then(|safe| {
-                        crate::thumb::ensure_image_thumb(&safe, &state.library_path, side)
-                    }) {
-                        Ok(thumb) => respond_media(request, &thumb, true),
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/browse/file" && method == Method::Get {
-                    let Some(raw) = query_param(&url, "path") else {
-                        let _ = request.respond(cors_json(
-                            StatusCode(400),
-                            &json_err("path required"),
-                        ));
-                        return;
-                    };
-                    match allow_read_path(&state, Path::new(&raw)) {
-                        Ok(safe) => respond_media(request, &safe, is_immutable_media(&safe)),
-                        Err(e) => {
-                            log::warn!(
-                                target: "inspirex",
-                                "browse_file_deny path={} err={}",
-                                raw,
-                                e
-                            );
-                            let _ = request.respond(cors_json(StatusCode(403), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/invoke" && method == Method::Post {
-                    match read_json::<crate::models::InvokeRequest>(&mut request) {
-                        Ok(req) => {
-                            let cmd = req.cmd.trim().to_string();
-                            log::info!(target: "inspirex", "http_invoke cmd={}", cmd);
-                            match crate::rpc::dispatch(&state, &cmd, req.args) {
-                                Ok(v) => {
-                                    let body =
-                                        serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
-                                    let _ = request.respond(cors_json(StatusCode(200), &body));
-                                }
-                                Err(e) => {
-                                    log::warn!(
-                                        target: "inspirex",
-                                        "http_invoke_fail cmd={} err={}",
-                                        cmd,
-                                        e
-                                    );
-                                    let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/library/info" && method == Method::Get {
-                    match library_info(&state) {
-                        Ok(info) => {
-                            let body = serde_json::to_string(&info).unwrap_or_else(|_| "{}".into());
+                    match import_paths(&state, paths, req.folder_id) {
+                        Ok(result) => {
+                            let body =
+                                serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
                             let _ = request.respond(cors_json(StatusCode(200), &body));
                         }
                         Err(e) => {
                             let _ = request.respond(cors_json(StatusCode(500), &json_err(&e)));
                         }
                     }
-                    return;
                 }
+            }
+            Err(e) => {
+                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
+            }
+        }
+        return;
+    }
 
-                if path == "/v1/folders" && method == Method::Get {
-                    match state.open_db().and_then(|c| db::list_folders(&c)) {
-                        Ok(list) => {
-                            let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                            let _ = request.respond(cors_json(StatusCode(200), &body));
-                        }
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(500), &json_err(&e.to_string())));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/folders" && method == Method::Post {
-                    match read_json::<IngestCreateFolderRequest>(&mut request) {
-                        Ok(req) => match create_folder(&state, req.name, req.parent_id) {
-                            Ok(folder) => {
-                                let body = serde_json::to_string(&folder).unwrap_or_else(|_| "{}".into());
-                                let _ = request.respond(cors_json(StatusCode(200), &body));
-                            }
-                            Err(e) => {
-                                let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                            }
-                        },
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/tags" && method == Method::Get {
-                    match state.open_db().and_then(|c| db::list_tags(&c)) {
-                        Ok(list) => {
-                            let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                            let _ = request.respond(cors_json(StatusCode(200), &body));
-                        }
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(500), &json_err(&e.to_string())));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/import/paths" && method == Method::Post {
-                    match read_json::<IngestImportPathsRequest>(&mut request) {
-                        Ok(req) => {
-                            let paths: Vec<String> = req
-                                .paths
-                                .into_iter()
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .take(50)
-                                .collect();
-                            if paths.is_empty() {
-                                let _ = request.respond(cors_json(
-                                    StatusCode(400),
-                                    &json_err("paths required"),
-                                ));
-                            } else {
-                                log::info!(
-                                    target: "inspirex",
-                                    "http_import_paths count={} folder={:?}",
-                                    paths.len(),
-                                    req.folder_id
-                                );
-                                match import_paths(&state, paths, req.folder_id) {
-                                    Ok(result) => {
-                                        let body = serde_json::to_string(&result)
-                                            .unwrap_or_else(|_| "{}".into());
-                                        let _ = request.respond(cors_json(StatusCode(200), &body));
-                                    }
-                                    Err(e) => {
-                                        let _ = request.respond(cors_json(StatusCode(500), &json_err(&e)));
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = request.respond(cors_json(StatusCode(400), &json_err(&e)));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/import" && method == Method::Post {
-                    if !authorize(&request, &state.ingest_token) {
-                        let _ = request.respond(cors_json(
-                            StatusCode(401),
-                            r#"{"ok":false,"error":"unauthorized"}"#,
-                        ));
-                        return;
-                    }
-                    let mut body = String::new();
-                    if let Err(e) = request.as_reader().read_to_string(&mut body) {
-                        let _ = request.respond(cors_json(
-                            StatusCode(400),
-                            &format!(r#"{{"ok":false,"error":"read body: {e}"}}"#),
-                        ));
-                        return;
-                    }
-                    let parsed: Result<IngestImportRequest, _> = serde_json::from_str(&body);
-                    let req = match parsed {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = request.respond(cors_json(
-                                StatusCode(400),
-                                &format!(r#"{{"ok":false,"error":"json: {e}"}}"#),
-                            ));
-                            return;
-                        }
-                    };
-                    if req.image_url.trim().is_empty() {
-                        let _ = request.respond(cors_json(
-                            StatusCode(400),
-                            r#"{"ok":false,"error":"imageUrl required"}"#,
-                        ));
-                        return;
-                    }
-                    let inline = req
-                        .image_base64
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .and_then(|s| match crate::library::decode_image_base64(s) {
-                            Ok(b) => Some(b),
-                            Err(e) => {
-                                log::warn!(target: "inspirex", "ingest_b64_fail err={}", e);
-                                None
-                            }
-                        });
-                    match crate::library::import_from_url_bytes(
-                        &state,
-                        &req.image_url,
-                        req.page_url.as_deref(),
-                        req.title.as_deref(),
-                        req.notes.as_deref(),
-                        req.folder_id,
-                        inline.as_deref(),
-                        req.mime.as_deref(),
-                        Some("plugin"),
-                        req.source_ref.as_deref(),
-                    ) {
-                        Ok(result) => {
-                            let payload = serde_json::json!({
-                                "ok": true,
-                                "imported": result.imported,
-                                "skipped": result.skipped,
-                                "errors": result.errors,
-                                "runId": result.run_id,
-                            });
-                            let _ = request.respond(cors_json(
-                                StatusCode(200),
-                                &payload.to_string(),
-                            ));
-                        }
-                        Err(e) => {
-                            log::warn!(target: "inspirex", "ingest_import_fail err={}", e);
-                            let _ = request.respond(cors_json(
-                                StatusCode(500),
-                                &format!(r#"{{"ok":false,"error":{}}}"#, serde_json::to_string(&e).unwrap_or_default()),
-                            ));
-                        }
-                    }
-                    return;
-                }
-
-                if path == "/v1/import/batch" && method == Method::Post {
-                    if !authorize(&request, &state.ingest_token) {
-                        let _ = request.respond(cors_json(
-                            StatusCode(401),
-                            r#"{"ok":false,"error":"unauthorized"}"#,
-                        ));
-                        return;
-                    }
-                    let mut body = String::new();
-                    if let Err(e) = request.as_reader().read_to_string(&mut body) {
-                        let _ = request.respond(cors_json(
-                            StatusCode(400),
-                            &format!(r#"{{"ok":false,"error":"read body: {e}"}}"#),
-                        ));
-                        return;
-                    }
-                    let parsed: Result<IngestImportBatchRequest, _> = serde_json::from_str(&body);
-                    let req = match parsed {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = request.respond(cors_json(
-                                StatusCode(400),
-                                &format!(r#"{{"ok":false,"error":"json: {e}"}}"#),
-                            ));
-                            return;
-                        }
-                    };
-                    let urls: Vec<String> = req
-                        .image_urls
-                        .into_iter()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .take(30)
-                        .collect();
-                    if urls.is_empty() {
-                        let _ = request.respond(cors_json(
-                            StatusCode(400),
-                            r#"{"ok":false,"error":"imageUrls required"}"#,
-                        ));
-                        return;
-                    }
-                    let batch_id = uuid::Uuid::new_v4().to_string();
-                    log::info!(
-                        target: "inspirex",
-                        "ingest_batch_start run_id={} count={} page={:?}",
-                        batch_id,
-                        urls.len(),
-                        req.page_url
-                    );
-                    let mut imported = 0usize;
-                    let mut skipped = 0usize;
-                    let mut errors = Vec::new();
-                    for image_url in &urls {
-                        match import_from_url(
-                            &state,
-                            image_url,
-                            req.page_url.as_deref(),
-                            req.title.as_deref(),
-                            req.notes.as_deref(),
-                            req.folder_id.clone(),
-                        ) {
-                            Ok(result) => {
-                                imported += result.imported;
-                                skipped += result.skipped;
-                                errors.extend(result.errors);
-                            }
-                            Err(e) => errors.push(format!("{image_url}: {e}")),
-                        }
-                    }
-                    log::info!(
-                        target: "inspirex",
-                        "ingest_batch_done run_id={} imported={} skipped={} errors={}",
-                        batch_id,
-                        imported,
-                        skipped,
-                        errors.len()
-                    );
-                    let payload = serde_json::json!({
-                        "ok": true,
-                        "imported": imported,
-                        "skipped": skipped,
-                        "errors": errors,
-                        "runId": batch_id,
-                    });
-                    let _ = request.respond(cors_json(StatusCode(200), &payload.to_string()));
-                    return;
-                }
-
+    if path == "/v1/import" && method == Method::Post {
+        if !authorize(&request, &state.ingest_token) {
+            let _ = request.respond(cors_json(
+                StatusCode(401),
+                r#"{"ok":false,"error":"unauthorized"}"#,
+            ));
+            return;
+        }
+        let mut body = String::new();
+        if let Err(e) = request.as_reader().read_to_string(&mut body) {
+            let _ = request.respond(cors_json(
+                StatusCode(400),
+                &format!(r#"{{"ok":false,"error":"read body: {e}"}}"#),
+            ));
+            return;
+        }
+        let parsed: Result<IngestImportRequest, _> = serde_json::from_str(&body);
+        let req = match parsed {
+            Ok(r) => r,
+            Err(e) => {
                 let _ = request.respond(cors_json(
-                    StatusCode(404),
-                    r#"{"ok":false,"error":"not found"}"#,
+                    StatusCode(400),
+                    &format!(r#"{{"ok":false,"error":"json: {e}"}}"#),
                 ));
+                return;
+            }
+        };
+        if req.image_url.trim().is_empty() {
+            let _ = request.respond(cors_json(
+                StatusCode(400),
+                r#"{"ok":false,"error":"imageUrl required"}"#,
+            ));
+            return;
+        }
+        let inline = req
+            .image_base64
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| match crate::library::decode_image_base64(s) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log::warn!(target: "inspirex", "ingest_b64_fail err={}", e);
+                    None
+                }
+            });
+        match crate::library::import_from_url_bytes(
+            &state,
+            &req.image_url,
+            req.page_url.as_deref(),
+            req.title.as_deref(),
+            req.notes.as_deref(),
+            req.folder_id,
+            inline.as_deref(),
+            req.mime.as_deref(),
+            Some("plugin"),
+            req.source_ref.as_deref(),
+        ) {
+            Ok(result) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "imported": result.imported,
+                    "skipped": result.skipped,
+                    "errors": result.errors,
+                    "runId": result.run_id,
+                });
+                let _ = request.respond(cors_json(StatusCode(200), &payload.to_string()));
+            }
+            Err(e) => {
+                log::warn!(target: "inspirex", "ingest_import_fail err={}", e);
+                let _ = request.respond(cors_json(
+                    StatusCode(500),
+                    &format!(
+                        r#"{{"ok":false,"error":{}}}"#,
+                        serde_json::to_string(&e).unwrap_or_default()
+                    ),
+                ));
+            }
+        }
+        return;
+    }
 
+    if path == "/v1/import/batch" && method == Method::Post {
+        if !authorize(&request, &state.ingest_token) {
+            let _ = request.respond(cors_json(
+                StatusCode(401),
+                r#"{"ok":false,"error":"unauthorized"}"#,
+            ));
+            return;
+        }
+        let mut body = String::new();
+        if let Err(e) = request.as_reader().read_to_string(&mut body) {
+            let _ = request.respond(cors_json(
+                StatusCode(400),
+                &format!(r#"{{"ok":false,"error":"read body: {e}"}}"#),
+            ));
+            return;
+        }
+        let parsed: Result<IngestImportBatchRequest, _> = serde_json::from_str(&body);
+        let req = match parsed {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = request.respond(cors_json(
+                    StatusCode(400),
+                    &format!(r#"{{"ok":false,"error":"json: {e}"}}"#),
+                ));
+                return;
+            }
+        };
+        let urls: Vec<String> = req
+            .image_urls
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(30)
+            .collect();
+        if urls.is_empty() {
+            let _ = request.respond(cors_json(
+                StatusCode(400),
+                r#"{"ok":false,"error":"imageUrls required"}"#,
+            ));
+            return;
+        }
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        log::info!(
+            target: "inspirex",
+            "ingest_batch_start run_id={} count={} page={:?}",
+            batch_id,
+            urls.len(),
+            req.page_url
+        );
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        let mut errors = Vec::new();
+        for image_url in &urls {
+            match import_from_url(
+                &state,
+                image_url,
+                req.page_url.as_deref(),
+                req.title.as_deref(),
+                req.notes.as_deref(),
+                req.folder_id.clone(),
+            ) {
+                Ok(result) => {
+                    imported += result.imported;
+                    skipped += result.skipped;
+                    errors.extend(result.errors);
+                }
+                Err(e) => errors.push(format!("{image_url}: {e}")),
+            }
+        }
+        log::info!(
+            target: "inspirex",
+            "ingest_batch_done run_id={} imported={} skipped={} errors={}",
+            batch_id,
+            imported,
+            skipped,
+            errors.len()
+        );
+        let payload = serde_json::json!({
+            "ok": true,
+            "imported": imported,
+            "skipped": skipped,
+            "errors": errors,
+            "runId": batch_id,
+        });
+        let _ = request.respond(cors_json(StatusCode(200), &payload.to_string()));
+        return;
+    }
+
+    let _ = request.respond(cors_json(
+        StatusCode(404),
+        r#"{"ok":false,"error":"not found"}"#,
+    ));
 }
-
 
 fn is_immutable_media(path: &Path) -> bool {
     path.components().any(|c| {
@@ -710,9 +690,9 @@ fn cache_control_for(immutable: bool) -> &'static str {
 }
 
 fn parse_byte_range(headers: &[Header], len: u64) -> Option<(u64, u64)> {
-    let raw = headers.iter().find(|h| {
-        h.field.as_str().as_str().eq_ignore_ascii_case("Range")
-    })?;
+    let raw = headers
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Range"))?;
     let s = raw.value.as_str().trim().strip_prefix("bytes=")?;
     let (a, b) = s.split_once('-')?;
     let (start, end) = if a.is_empty() {
@@ -761,16 +741,11 @@ fn respond_media(request: tiny_http::Request, path: &Path, immutable: bool) {
             if let Some((start, end)) = range {
                 let nbytes = end - start + 1;
                 if file.seek(SeekFrom::Start(start)).is_err() {
-                    let _ = request.respond(cors_json(
-                        StatusCode(416),
-                        &json_err("range seek failed"),
-                    ));
+                    let _ =
+                        request.respond(cors_json(StatusCode(416), &json_err("range seek failed")));
                     return;
                 }
-                headers.push(hdr(
-                    "Content-Range",
-                    &format!("bytes {start}-{end}/{len}"),
-                ));
+                headers.push(hdr("Content-Range", &format!("bytes {start}-{end}/{len}")));
                 log::debug!(
                     target: "inspirex",
                     "browse_file_range path={} start={} end={} mime={}",
@@ -825,7 +800,6 @@ fn respond_media(request: tiny_http::Request, path: &Path, immutable: bool) {
     }
 }
 
-
 fn authorize(request: &tiny_http::Request, token: &str) -> bool {
     if token.is_empty() {
         return true;
@@ -850,28 +824,34 @@ fn cors_headers() -> Vec<Header> {
             &b"Content-Type, Authorization"[..],
         )
         .unwrap(),
-        Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, OPTIONS"[..])
-            .unwrap(),
+        Header::from_bytes(
+            &b"Access-Control-Allow-Methods"[..],
+            &b"GET, POST, OPTIONS"[..],
+        )
+        .unwrap(),
         Header::from_bytes(&b"Access-Control-Allow-Private-Network"[..], &b"true"[..]).unwrap(),
-        Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap(),
+        Header::from_bytes(
+            &b"Content-Type"[..],
+            &b"application/json; charset=utf-8"[..],
+        )
+        .unwrap(),
     ]
 }
 
 fn cors_json(status: StatusCode, body: &str) -> Response<Cursor<Vec<u8>>> {
     let data = body.as_bytes().to_vec();
     let len = data.len();
-    Response::new(
-        status,
-        cors_headers(),
-        Cursor::new(data),
-        Some(len),
-        None,
-    )
+    Response::new(status, cors_headers(), Cursor::new(data), Some(len), None)
 }
 
 fn cors_empty(status: StatusCode) -> Response<Cursor<Vec<u8>>> {
     let mut headers = cors_headers();
-    headers.retain(|h| !h.field.as_str().as_str().eq_ignore_ascii_case("Content-Type"));
+    headers.retain(|h| {
+        !h.field
+            .as_str()
+            .as_str()
+            .eq_ignore_ascii_case("Content-Type")
+    });
     Response::new(status, headers, Cursor::new(Vec::new()), Some(0), None)
 }
 
@@ -879,7 +859,9 @@ fn json_err(msg: &str) -> String {
     serde_json::json!({ "ok": false, "error": msg }).to_string()
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(request: &mut tiny_http::Request) -> Result<T, String> {
+fn read_json<T: serde::de::DeserializeOwned>(
+    request: &mut tiny_http::Request,
+) -> Result<T, String> {
     let mut body = String::new();
     Read::read_to_string(&mut request.as_reader(), &mut body)
         .map_err(|e| format!("read body: {e}"))?;
@@ -950,7 +932,10 @@ mod tests {
 
     #[test]
     fn percent_decode_utf8_folder() {
-        assert_eq!(percent_decode("%E5%A5%BD%E5%86%85%E5%AE%B9%E5%9B%BE"), "好内容图");
+        assert_eq!(
+            percent_decode("%E5%A5%BD%E5%86%85%E5%AE%B9%E5%9B%BE"),
+            "好内容图"
+        );
     }
 
     #[test]
@@ -968,7 +953,9 @@ mod tests {
             .map(|h| h.field.as_str().as_str().to_string())
             .collect();
         assert!(
-            names.iter().any(|n| n.eq_ignore_ascii_case("Access-Control-Allow-Private-Network")),
+            names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case("Access-Control-Allow-Private-Network")),
             "missing PNA header, got {names:?}"
         );
     }
@@ -996,7 +983,9 @@ mod tests {
 
     #[test]
     fn immutable_cache_for_thumb_dir() {
-        assert!(is_immutable_media(Path::new("/tmp/lib/browse-thumbs/abc.jpg")));
+        assert!(is_immutable_media(Path::new(
+            "/tmp/lib/browse-thumbs/abc.jpg"
+        )));
         assert!(is_immutable_media(Path::new("/tmp/lib/thumbs/id.jpg")));
         assert!(!is_immutable_media(Path::new("/Volumes/Lexar/a.jpg")));
         assert_eq!(

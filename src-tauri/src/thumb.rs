@@ -6,12 +6,80 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-pub fn cache_dir(library_path: &Path) -> PathBuf {
-    library_path.join("browse-thumbs")
+/// 本机选定的缩略图根目录。配置文件不存在时才用环境变量或这个默认值。
+pub const DEFAULT_THUMB_ROOT: &str = "/Volumes/Lexar/Inspirex";
+
+/// 网格可直接显示原图的上限。超过则只显示缩略图。前端使用同一阈值。
+#[allow(dead_code)]
+pub const DIRECT_MAX_BYTES: u64 = 512 * 1024;
+
+#[allow(dead_code)]
+pub fn within_direct_preview(size: u64) -> bool {
+    size > 0 && size <= DIRECT_MAX_BYTES
+}
+
+pub fn thumb_root_file() -> PathBuf {
+    std::env::var("INSPIREX_THUMB_ROOT_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("InspireX")
+                .join("thumb-root")
+        })
+}
+
+/// 已保存的路径优先。文件不存在时才读 `INSPIREX_THUMB_ROOT`，再落到 Lexar 默认目录。
+pub fn resolve_thumb_root(library_path: &Path) -> PathBuf {
+    let file = thumb_root_file();
+    if file.exists() {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            let saved = text.trim();
+            if !saved.is_empty() {
+                return PathBuf::from(saved);
+            }
+        }
+        return library_path.join("thumb-cache");
+    }
+    if let Ok(from_env) = std::env::var("INSPIREX_THUMB_ROOT") {
+        let from_env = from_env.trim();
+        if !from_env.is_empty() {
+            return PathBuf::from(from_env);
+        }
+    }
+    let preferred = PathBuf::from(DEFAULT_THUMB_ROOT);
+    if Path::new("/Volumes/Lexar").exists() {
+        return preferred;
+    }
+    library_path.join("thumb-cache")
+}
+
+/// 单测把缩略图根指到临时目录，避免写成用户已保存的 Lexar 路径。
+#[cfg(test)]
+pub fn isolate_thumb_root(dir: &Path) {
+    let file = dir.join("thumb-root-unset");
+    let _ = std::fs::remove_file(&file);
+    std::env::set_var("INSPIREX_THUMB_ROOT_FILE", &file);
+    std::env::set_var("INSPIREX_THUMB_ROOT", dir.join("thumb-cache"));
+}
+
+pub fn write_thumb_root_file(path: &Path) -> Result<(), String> {
+    let file = thumb_root_file();
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&file, format!("{}\n", path.display())).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn cache_dir(thumb_root: &Path) -> PathBuf {
+    thumb_root.join("img")
 }
 
 fn cache_key(path: &Path, max_side: u32) -> String {
@@ -27,10 +95,12 @@ fn cache_key(path: &Path, max_side: u32) -> String {
     hex::encode(Sha256::digest(raw.as_bytes()))
 }
 
-fn cached_jpg(library_path: &Path, path: &Path, max_side: u32) -> Result<PathBuf, String> {
-    let dir = cache_dir(library_path);
+fn cached_jpg(thumb_root: &Path, path: &Path, max_side: u32) -> Result<PathBuf, String> {
+    let key = cache_key(path, max_side);
+    let shard = key.get(..2).unwrap_or("00");
+    let dir = cache_dir(thumb_root).join(shard);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join(format!("{}.jpg", cache_key(path, max_side))))
+    Ok(dir.join(format!("{key}.jpg")))
 }
 
 fn inflight() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
@@ -49,11 +119,11 @@ fn with_inflight<T>(key: &str, f: impl FnOnce() -> Result<T, String>) -> Result<
     f()
 }
 
-fn ensure_video_thumb(path: &Path, library_path: &Path, max_side: u32) -> Result<PathBuf, String> {
+fn ensure_video_thumb(path: &Path, thumb_root: &Path, max_side: u32) -> Result<PathBuf, String> {
     if !has_ffmpeg() {
         return Err("需要 ffmpeg 才能生成视频预览".into());
     }
-    let thumb = cached_jpg(library_path, path, max_side)?;
+    let thumb = cached_jpg(thumb_root, path, max_side)?;
     if thumb.exists() {
         return Ok(thumb);
     }
@@ -76,16 +146,20 @@ fn ensure_video_thumb(path: &Path, library_path: &Path, max_side: u32) -> Result
 
 /// 确保缩略图落盘，返回本地绝对路径（勿再 base64，避免 IPC 卡顿）。
 /// 图片走缩放 JPEG；视频抽关键帧时直接缩到 max_side。
-pub fn ensure_image_thumb(path: &Path, library_path: &Path, max_side: u32) -> Result<PathBuf, String> {
+pub fn ensure_image_thumb(
+    path: &Path,
+    thumb_root: &Path,
+    max_side: u32,
+) -> Result<PathBuf, String> {
     let mime = guess_mime(path).unwrap_or("");
     if mime.starts_with("video/") || is_video(path) {
-        return ensure_video_thumb(path, library_path, max_side);
+        return ensure_video_thumb(path, thumb_root, max_side);
     }
     if !mime.starts_with("image/") {
         return Err("不是图片或视频".into());
     }
 
-    let thumb = cached_jpg(library_path, path, max_side)?;
+    let thumb = cached_jpg(thumb_root, path, max_side)?;
     if thumb.exists() {
         return Ok(thumb);
     }
@@ -118,7 +192,7 @@ pub fn ensure_image_thumb(path: &Path, library_path: &Path, max_side: u32) -> Re
 }
 
 /// 后台预热当前页缩略图，不阻塞列表响应。新的一次预热会取消上一轮。
-pub fn spawn_warmup(library_path: PathBuf, paths: Vec<String>, max_side: u32) {
+pub fn spawn_warmup(thumb_root: PathBuf, paths: Vec<String>, max_side: u32) {
     if paths.is_empty() {
         return;
     }
@@ -135,13 +209,14 @@ pub fn spawn_warmup(library_path: PathBuf, paths: Vec<String>, max_side: u32) {
                     log::debug!(target: "inspirex", "thumb_warm_cancel gen={}", gen);
                     return;
                 }
-                if ensure_image_thumb(Path::new(p), &library_path, max_side).is_ok() {
+                if ensure_image_thumb(Path::new(p), &thumb_root, max_side).is_ok() {
                     ok += 1;
                 }
             }
             log::info!(
                 target: "inspirex",
-                "thumb_warm n={} ok={} ms={}",
+                "thumb_warm root={} n={} ok={} ms={}",
+                thumb_root.display(),
                 n,
                 ok,
                 t0.elapsed().as_millis()
@@ -203,5 +278,20 @@ mod thumb_tests {
         assert!(thumb.extension().and_then(|e| e.to_str()) == Some("jpg"));
         let again = ensure_image_thumb(&video, &lib, 64).unwrap();
         assert_eq!(thumb, again);
+    }
+
+    #[test]
+    fn saved_thumb_root_beats_env() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("thumb-root");
+        std::fs::write(&file, "/tmp/inspirex-from-file\n").unwrap();
+        std::env::set_var("INSPIREX_THUMB_ROOT_FILE", &file);
+        std::env::set_var("INSPIREX_THUMB_ROOT", "/tmp/inspirex-from-env");
+        let got = resolve_thumb_root(dir.path());
+        assert_eq!(got, PathBuf::from("/tmp/inspirex-from-file"));
+        assert!(within_direct_preview(DIRECT_MAX_BYTES));
+        assert!(!within_direct_preview(DIRECT_MAX_BYTES + 1));
+        std::env::remove_var("INSPIREX_THUMB_ROOT_FILE");
+        std::env::remove_var("INSPIREX_THUMB_ROOT");
     }
 }

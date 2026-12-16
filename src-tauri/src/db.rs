@@ -1,4 +1,4 @@
-use crate::models::{Asset, Folder, GenJob, PromptCategory, PromptPreset, Source, Tag};
+use crate::models::{Asset, CollectArchive, Folder, GenJob, PromptCategory, PromptPreset, Source, Tag};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use thiserror::Error;
@@ -146,12 +146,27 @@ fn migrate(conn: &Connection) -> DbResult<()> {
         );
         "#,
     )?;
-    add_column_if_missing(conn, "assets", "source_kind", "TEXT NOT NULL DEFAULT 'local'")?;
+    add_column_if_missing(
+        conn,
+        "assets",
+        "source_kind",
+        "TEXT NOT NULL DEFAULT 'local'",
+    )?;
     add_column_if_missing(conn, "assets", "source_ref", "TEXT")?;
-    add_column_if_missing(conn, "gen_jobs", "output_paths", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_column_if_missing(
+        conn,
+        "gen_jobs",
+        "output_paths",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
     add_column_if_missing(conn, "prompt_presets", "image_path", "TEXT")?;
     add_column_if_missing(conn, "prompt_presets", "category_id", "TEXT")?;
-    add_column_if_missing(conn, "prompt_presets", "source_kind", "TEXT NOT NULL DEFAULT 'local'")?;
+    add_column_if_missing(
+        conn,
+        "prompt_presets",
+        "source_kind",
+        "TEXT NOT NULL DEFAULT 'local'",
+    )?;
     add_column_if_missing(conn, "prompt_presets", "source_uid", "TEXT")?;
     add_column_if_missing(conn, "prompt_categories", "source_key", "TEXT")?;
     conn.execute_batch(
@@ -160,6 +175,26 @@ fn migrate(conn: &Connection) -> DbResult<()> {
             ON prompt_presets(source_uid) WHERE source_uid IS NOT NULL AND source_uid != '';
         CREATE UNIQUE INDEX IF NOT EXISTS idx_prompt_categories_source_key
             ON prompt_categories(source_key) WHERE source_key IS NOT NULL AND source_key != '';
+
+        CREATE TABLE IF NOT EXISTS path_marks (
+            source_key TEXT NOT NULL,
+            tag_name TEXT NOT NULL,
+            color INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (source_key, tag_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_path_marks_tag ON path_marks(tag_name);
+
+        CREATE TABLE IF NOT EXISTS collects (
+            id TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            imported INTEGER NOT NULL DEFAULT 0,
+            skipped INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            run_id TEXT,
+            created_at TEXT NOT NULL
+        );
         "#,
     )?;
     Ok(())
@@ -173,6 +208,45 @@ fn add_column_if_missing(conn: &Connection, table: &str, col: &str, decl: &str) 
         log::info!(target: "inspirex", "migrate_add_column table={} col={}", table, col);
     }
     Ok(())
+}
+
+pub fn upsert_path_mark(
+    conn: &Connection,
+    source_key: &str,
+    tag_name: &str,
+    color: i64,
+    updated_at: &str,
+) -> DbResult<()> {
+    conn.execute(
+        r#"INSERT INTO path_marks (source_key, tag_name, color, updated_at)
+           VALUES (?1, ?2, ?3, ?4)
+           ON CONFLICT(source_key, tag_name) DO UPDATE SET color = excluded.color, updated_at = excluded.updated_at"#,
+        params![source_key, tag_name, color, updated_at],
+    )?;
+    Ok(())
+}
+
+pub fn delete_path_mark(conn: &Connection, source_key: &str, tag_name: &str) -> DbResult<()> {
+    conn.execute(
+        "DELETE FROM path_marks WHERE source_key = ?1 AND tag_name = ?2",
+        params![source_key, tag_name],
+    )?;
+    Ok(())
+}
+
+pub fn list_path_mark_keys(conn: &Connection, tag_name: &str) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_key FROM path_marks WHERE tag_name = ?1 ORDER BY source_key",
+    )?;
+    let rows = stmt.query_map(params![tag_name], |row| row.get(0))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+}
+
+pub fn list_path_marks_for_key(conn: &Connection, source_key: &str) -> DbResult<Vec<(String, i64)>> {
+    let mut stmt = conn
+        .prepare("SELECT tag_name, color FROM path_marks WHERE source_key = ?1 ORDER BY tag_name")?;
+    let rows = stmt.query_map(params![source_key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
 
 pub fn asset_count(conn: &Connection) -> DbResult<i64> {
@@ -318,10 +392,7 @@ pub fn delete_folder(conn: &Connection, folder_id: &str) -> DbResult<(usize, usi
     let mut deleted = 0usize;
 
     for id in &ids {
-        tx.execute(
-            "DELETE FROM folder_items WHERE folder_id = ?1",
-            params![id],
-        )?;
+        tx.execute("DELETE FROM folder_items WHERE folder_id = ?1", params![id])?;
         unlinked += tx.execute(
             "UPDATE assets SET folder_id = NULL, updated_at = ?1 WHERE folder_id = ?2",
             params![now, id],
@@ -546,6 +617,26 @@ pub fn set_asset_tags(conn: &Connection, asset_id: &str, tag_names: &[String]) -
     Ok(())
 }
 
+/// 去掉指定前缀的自动标签，再写入新的一组。其余标签原样保留。
+pub fn replace_prefixed_tags(
+    conn: &Connection,
+    asset_id: &str,
+    prefix: &str,
+    auto_names: &[String],
+) -> DbResult<()> {
+    let existing = load_tags_for(conn, asset_id)?;
+    let mut next: Vec<String> = existing
+        .into_iter()
+        .filter(|name| !name.starts_with(prefix))
+        .collect();
+    for name in auto_names {
+        if !next.iter().any(|n| n == name) {
+            next.push(name.clone());
+        }
+    }
+    set_asset_tags(conn, asset_id, &next)
+}
+
 fn load_tags_for(conn: &Connection, asset_id: &str) -> DbResult<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT t.name FROM tags t
@@ -590,11 +681,7 @@ const ASSET_SELECT: &str = r#"
     FROM assets
 "#;
 
-pub fn list_assets(
-    conn: &Connection,
-    folder_id: Option<&str>,
-    limit: i64,
-) -> DbResult<Vec<Asset>> {
+pub fn list_assets(conn: &Connection, folder_id: Option<&str>, limit: i64) -> DbResult<Vec<Asset>> {
     list_assets_ex(conn, folder_id, None, None, limit)
 }
 
@@ -651,6 +738,21 @@ pub fn fts_search(conn: &Connection, query: &str, limit: i64) -> DbResult<Vec<As
     Ok(out)
 }
 
+pub fn get_embedding(conn: &Connection, asset_id: &str) -> DbResult<Option<(String, Vec<f32>)>> {
+    let row = conn
+        .query_row(
+            "SELECT model, vector_json FROM embeddings WHERE asset_id = ?1",
+            params![asset_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((model, json)) = row else {
+        return Ok(None);
+    };
+    let vector = serde_json::from_str(&json).unwrap_or_default();
+    Ok(Some((model, vector)))
+}
+
 pub fn list_embeddings(conn: &Connection) -> DbResult<Vec<(String, Vec<f32>)>> {
     let mut stmt = conn.prepare("SELECT asset_id, vector_json FROM embeddings")?;
     let rows = stmt.query_map([], |r| {
@@ -671,11 +773,9 @@ pub fn get_assets_by_ids(conn: &Connection, ids: &[String]) -> DbResult<Vec<Asse
     let mut out = Vec::new();
     for id in ids {
         let asset = conn
-            .query_row(
-                &format!("{ASSET_SELECT} WHERE id = ?1"),
-                params![id],
-                |r| map_asset(conn, r),
-            )
+            .query_row(&format!("{ASSET_SELECT} WHERE id = ?1"), params![id], |r| {
+                map_asset(conn, r)
+            })
             .optional()?;
         if let Some(a) = asset {
             out.push(a);
@@ -685,17 +785,18 @@ pub fn get_assets_by_ids(conn: &Connection, ids: &[String]) -> DbResult<Vec<Asse
 }
 
 pub fn get_asset(conn: &Connection, id: &str) -> DbResult<Option<Asset>> {
-    conn.query_row(
-        &format!("{ASSET_SELECT} WHERE id = ?1"),
-        params![id],
-        |r| map_asset(conn, r),
-    )
+    conn.query_row(&format!("{ASSET_SELECT} WHERE id = ?1"), params![id], |r| {
+        map_asset(conn, r)
+    })
     .optional()
     .map_err(DbError::from)
 }
 
 /// 返回 (stored_path, thumb_path) 便于删文件。
-pub fn delete_asset(conn: &Connection, asset_id: &str) -> DbResult<Option<(String, Option<String>)>> {
+pub fn delete_asset(
+    conn: &Connection,
+    asset_id: &str,
+) -> DbResult<Option<(String, Option<String>)>> {
     let paths: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT stored_path, thumb_path FROM assets WHERE id = ?1",
@@ -881,6 +982,44 @@ pub fn insert_source(conn: &Connection, source: &Source) -> DbResult<()> {
     Ok(())
 }
 
+pub fn insert_collect(conn: &Connection, row: &CollectArchive) -> DbResult<()> {
+    conn.execute(
+        r#"INSERT INTO collects (id, url, kind, imported, skipped, error, run_id, created_at)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"#,
+        params![
+            row.id,
+            row.url,
+            row.kind,
+            row.imported,
+            row.skipped,
+            row.error,
+            row.run_id,
+            row.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_collects(conn: &Connection, limit: i64) -> DbResult<Vec<CollectArchive>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT id, url, kind, imported, skipped, error, run_id, created_at
+           FROM collects ORDER BY created_at DESC LIMIT ?1"#,
+    )?;
+    let rows = stmt.query_map(params![limit], |row| {
+        Ok(CollectArchive {
+            id: row.get(0)?,
+            url: row.get(1)?,
+            kind: row.get(2)?,
+            imported: row.get(3)?,
+            skipped: row.get(4)?,
+            error: row.get(5)?,
+            run_id: row.get(6)?,
+            created_at: row.get(7)?,
+        })
+    })?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
 pub fn list_sources(conn: &Connection) -> DbResult<Vec<Source>> {
     let mut stmt = conn.prepare(&format!("{SOURCE_SELECT} ORDER BY created_at DESC"))?;
     let rows = stmt.query_map([], map_source)?;
@@ -1005,7 +1144,9 @@ pub fn update_gen_job(conn: &Connection, job: &GenJob) -> DbResult<()> {
 }
 
 pub fn list_gen_jobs(conn: &Connection, limit: i64) -> DbResult<Vec<GenJob>> {
-    let mut stmt = conn.prepare(&format!("{GEN_JOB_SELECT} ORDER BY created_at DESC LIMIT ?1"))?;
+    let mut stmt = conn.prepare(&format!(
+        "{GEN_JOB_SELECT} ORDER BY created_at DESC LIMIT ?1"
+    ))?;
     let rows = stmt.query_map(params![limit], map_gen_job)?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }

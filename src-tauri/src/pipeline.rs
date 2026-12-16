@@ -79,7 +79,16 @@ pub struct ImageMeta {
     pub colors: Vec<String>,
 }
 
-/// 提取尺寸与主色（采样）。
+/// 只读文件头里的像素尺寸，不采样颜色。
+pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    reader.into_dimensions().map_err(|e| e.to_string())
+}
+
+/// 提取尺寸与主色（采样）。调用方应传入缩略图，不要对大原图整图解码。
 pub fn analyze_image(path: &Path) -> Result<ImageMeta, String> {
     let img = image::open(path).map_err(|e| e.to_string())?;
     let (w, h) = img.dimensions();

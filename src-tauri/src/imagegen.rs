@@ -240,7 +240,8 @@ fn mock_files(
             .library_path
             .join("inbox")
             .join(format!("gen-{job_id}-{i}.png"));
-        img.save(&path).map_err(|e| format!("写 mock 图失败: {e}"))?;
+        img.save(&path)
+            .map_err(|e| format!("写 mock 图失败: {e}"))?;
         paths.push(path.display().to_string());
     }
     Ok(paths)
@@ -289,7 +290,9 @@ fn parse_minimax_images(json: &serde_json::Value) -> Result<Vec<MiniMaxImage>, S
             return Err(minimax_status_msg(code, msg));
         }
     }
-    let data = json.get("data").ok_or_else(|| format!("MiniMax 响应缺 data: {json}"))?;
+    let data = json
+        .get("data")
+        .ok_or_else(|| format!("MiniMax 响应缺 data: {json}"))?;
     let mut out = Vec::new();
     if let Some(urls) = data.get("image_urls").and_then(|v| v.as_array()) {
         for u in urls {
@@ -323,7 +326,12 @@ fn ext_from_bytes(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn write_image_bytes(state: &AppState, job_id: &str, i: usize, bytes: &[u8]) -> Result<String, String> {
+fn write_image_bytes(
+    state: &AppState,
+    job_id: &str,
+    i: usize,
+    bytes: &[u8],
+) -> Result<String, String> {
     let ext = ext_from_bytes(bytes);
     let dest: PathBuf = state
         .library_path
@@ -338,7 +346,10 @@ fn ureq_err(context: &str, e: ureq::Error) -> String {
         ureq::Error::Status(code, resp) => {
             let body = resp.into_string().unwrap_or_default();
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-                if let Some(status) = json.pointer("/base_resp/status_code").and_then(|v| v.as_i64()) {
+                if let Some(status) = json
+                    .pointer("/base_resp/status_code")
+                    .and_then(|v| v.as_i64())
+                {
                     let msg = json
                         .pointer("/base_resp/status_msg")
                         .and_then(|v| v.as_str())
@@ -387,10 +398,7 @@ fn minimax_files(
     );
     let resp = http_agent()
         .post(&url)
-        .set(
-            "Authorization",
-            &format!("Bearer {}", ep.api_key.trim()),
-        )
+        .set("Authorization", &format!("Bearer {}", ep.api_key.trim()))
         .set("Content-Type", "application/json")
         .send_json(body)
         .map_err(|e| ureq_err("MiniMax 生图请求失败", e))?;
@@ -544,6 +552,7 @@ mod tests {
         std::env::set_var("INSPIREX_LIBRARY_PATH", &lib);
         std::env::set_var("AI_MOCK_MODE", "true");
         std::env::set_var("IMAGE_GEN_PROVIDER", "mock");
+        crate::thumb::isolate_thumb_root(dir.path());
         let state = AppState::from_env();
         state.ensure_dirs().unwrap();
 
@@ -564,7 +573,9 @@ mod tests {
 
         let conn = state.open_db().unwrap();
         let before = db::list_assets(&conn, None, 20).unwrap();
-        assert!(!before.iter().any(|a| a.source_ref.as_deref() == Some(one.id.as_str())));
+        assert!(!before
+            .iter()
+            .any(|a| a.source_ref.as_deref() == Some(one.id.as_str())));
         drop(conn);
 
         let imported = import_job(&state, &one.id, None).unwrap();
@@ -589,7 +600,9 @@ mod tests {
         let conn = state.open_db().unwrap();
         let assets = db::list_assets(&conn, None, 20).unwrap();
         assert!(assets.iter().any(|a| a.source_kind == "ai"));
-        let ai = assets.iter().find(|a| a.source_ref.as_deref() == Some(batch.id.as_str()));
+        let ai = assets
+            .iter()
+            .find(|a| a.source_ref.as_deref() == Some(batch.id.as_str()));
         assert!(ai.unwrap().notes.as_deref().unwrap().contains("blue tiles"));
         let jobs = db::list_gen_jobs(&conn, 10).unwrap();
         assert!(jobs.len() >= 2);
@@ -614,7 +627,10 @@ mod tests {
         std::env::set_var("IMAGE_GEN_MODEL", "");
         let with_key = AppState::from_env();
         assert_eq!(effective_provider(&with_key), "minimax");
-        assert_eq!(default_model(&with_key.ai_image().model, "minimax"), "image-01");
+        assert_eq!(
+            default_model(&with_key.ai_image().model, "minimax"),
+            "image-01"
+        );
 
         std::env::remove_var("IMAGE_GEN_API_KEY");
         let no_key = AppState::from_env();

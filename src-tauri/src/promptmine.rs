@@ -14,6 +14,17 @@ const HTTP_TIMEOUT_SECS: u64 = 90;
 const MINE_PROMPT: &str = "你是文生图提示词挖掘器。根据图片写出可直接用于文生图的中文结果。\
 只输出 JSON，不要解释：{\"name\":\"不超过12字的短名称\",\"body\":\"含主体、构图、光线、风格、色彩的提示词\"}";
 
+const ASSIST_PROMPT: &str = "你在给个人素材库做归类。只根据画面判断，不要解释。\
+只输出 JSON：{\"subject\":\"人|汽车|动物|建筑|风景|食物|植物|文字|物品|未识别\",\"media\":\"视频|自拍|实况照片|人像|长曝光|全景照片|慢动作|连拍快照|截屏|录屏|动图|照片\"}。\
+subject 选画面里最主要的一类；看不清就写未识别。media 选最贴切的一类，普通静物照片写照片。";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistGuess {
+    pub subject: String,
+    pub media: String,
+    pub provider: String,
+}
+
 pub fn mine_from_image(state: &AppState, path: String) -> Result<MinedPrompt, String> {
     let path = path.trim();
     if path.is_empty() {
@@ -62,9 +73,7 @@ fn mock_mine(path: &Path) -> Result<MinedPrompt, String> {
     } else {
         stem.chars().take(12).collect()
     };
-    let body = format!(
-        "{tone}，{light}，{style}，主体清晰，适合文生图（mock 挖掘）"
-    );
+    let body = format!("{tone}，{light}，{style}，主体清晰，适合文生图（mock 挖掘）");
     Ok(MinedPrompt {
         name,
         body,
@@ -73,7 +82,13 @@ fn mock_mine(path: &Path) -> Result<MinedPrompt, String> {
 }
 
 fn mock_vocab(digest: &[u8], path: &Path) -> (&'static str, &'static str, &'static str) {
-    let tones = ["暖色静物", "冷调空间", "高饱和产品", "低饱和纪实", "金色黄昏"];
+    let tones = [
+        "暖色静物",
+        "冷调空间",
+        "高饱和产品",
+        "低饱和纪实",
+        "金色黄昏",
+    ];
     let lights = ["侧光", "逆光轮廓", "柔和漫射", "硬光阴影", "窗边自然光"];
     let styles = ["胶片质感", "电影构图", "极简商业", "手作质地", "建筑几何"];
     if let Ok(img) = image::open(path) {
@@ -116,19 +131,64 @@ fn mock_vocab(digest: &[u8], path: &Path) -> (&'static str, &'static str, &'stat
     )
 }
 
+/// 关键词和 CLIP 都无法判断时，用已配置的文本视觉模型看图。Mock 或无 Key 时不请求。
+pub fn assist_classify(state: &AppState, path: &Path) -> Result<Option<AssistGuess>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let ep = state.ai_text();
+    let provider = effective_of(&ep.provider, &ep.api_key);
+    if provider == "mock" {
+        log::info!(
+            target: "inspirex",
+            "organize_ai_skip reason=mock path={}",
+            path.display()
+        );
+        return Ok(None);
+    }
+    let text = vision_text(state, path, ASSIST_PROMPT, provider == "minimax", 0.1)?;
+    let guess = parse_assist(&text, &provider);
+    log::info!(
+        target: "inspirex",
+        "organize_ai_ok provider={} subject={} media={} path={}",
+        provider,
+        guess.subject,
+        guess.media,
+        path.display()
+    );
+    Ok(Some(guess))
+}
+
 fn vision_chat(state: &AppState, path: &Path, minimax: bool) -> Result<MinedPrompt, String> {
+    let text = vision_text(state, path, MINE_PROMPT, minimax, 0.3)?;
+    let mut mined = parse_mined(&text);
+    mined.provider = if minimax {
+        "minimax".into()
+    } else {
+        "openai_compat".into()
+    };
+    Ok(mined)
+}
+
+fn vision_text(
+    state: &AppState,
+    path: &Path,
+    prompt: &str,
+    minimax: bool,
+    temperature: f32,
+) -> Result<String, String> {
     let ep = state.ai_text();
     let data_url = image_data_url(path)?;
     let model = caption_model(&ep.model, minimax);
     let url = chat_endpoint(&ep.base_url, minimax);
     let body = serde_json::json!({
         "model": model,
-        "temperature": 0.3,
+        "temperature": temperature,
         "messages": [{
             "role": "user",
             "content": [
                 {"type": "image_url", "image_url": {"url": data_url}},
-                {"type": "text", "text": MINE_PROMPT}
+                {"type": "text", "text": prompt}
             ]
         }]
     });
@@ -142,10 +202,7 @@ fn vision_chat(state: &AppState, path: &Path, minimax: bool) -> Result<MinedProm
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .build()
         .post(&url)
-        .set(
-            "Authorization",
-            &format!("Bearer {}", ep.api_key.trim()),
-        )
+        .set("Authorization", &format!("Bearer {}", ep.api_key.trim()))
         .set("Content-Type", "application/json")
         .send_json(body)
         .map_err(|e| format!("挖掘请求失败: {e}"))?;
@@ -164,10 +221,44 @@ fn vision_chat(state: &AppState, path: &Path, minimax: bool) -> Result<MinedProm
             return Err(format!("挖掘失败 {code}: {msg}"));
         }
     }
-    let text = extract_chat_text(&json).ok_or_else(|| format!("挖掘未返回文本: {json}"))?;
-    let mut mined = parse_mined(&text);
-    mined.provider = if minimax { "minimax".into() } else { "openai_compat".into() };
-    Ok(mined)
+    extract_chat_text(&json).ok_or_else(|| format!("视觉模型未返回文本: {json}"))
+}
+
+pub fn parse_assist(text: &str, provider: &str) -> AssistGuess {
+    let allowed_subject = [
+        "人", "汽车", "动物", "建筑", "风景", "食物", "植物", "文字", "物品", "未识别",
+    ];
+    let allowed_media = [
+        "视频", "自拍", "实况照片", "人像", "长曝光", "全景照片", "慢动作", "连拍快照", "截屏", "录屏",
+        "动图", "照片",
+    ];
+    let mut subject = "未识别".to_string();
+    let mut media = "照片".to_string();
+    let json_slice = text.find('{').and_then(|i| {
+        text.rfind('}')
+            .map(|j| if j >= i { &text[i..=j] } else { text })
+    });
+    if let Some(raw) = json_slice {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+            if let Some(s) = v.get("subject").and_then(|x| x.as_str()) {
+                let s = s.trim();
+                if allowed_subject.contains(&s) {
+                    subject = s.to_string();
+                }
+            }
+            if let Some(s) = v.get("media").and_then(|x| x.as_str()) {
+                let s = s.trim();
+                if allowed_media.contains(&s) {
+                    media = s.to_string();
+                }
+            }
+        }
+    }
+    AssistGuess {
+        subject,
+        media,
+        provider: provider.to_string(),
+    }
 }
 
 fn caption_model(configured: &str, minimax: bool) -> String {
@@ -249,13 +340,8 @@ fn extract_chat_text(json: &serde_json::Value) -> Option<String> {
 
 fn parse_mined(text: &str) -> MinedPrompt {
     let json_slice = text.find('{').and_then(|i| {
-        text.rfind('}').map(|j| {
-            if j >= i {
-                &text[i..=j]
-            } else {
-                text
-            }
-        })
+        text.rfind('}')
+            .map(|j| if j >= i { &text[i..=j] } else { text })
     });
     if let Some(raw) = json_slice {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
@@ -318,15 +404,38 @@ mod tests {
         assert_eq!(mined.provider, "mock");
         assert!(!mined.name.is_empty());
         assert!(mined.body.contains("mock"));
-        assert!(mined.body.contains("暖色") || mined.body.contains("冷调") || mined.body.contains("色"));
+        assert!(
+            mined.body.contains("暖色") || mined.body.contains("冷调") || mined.body.contains("色")
+        );
+    }
+
+    #[test]
+    fn parse_assist_keeps_known_labels() {
+        let guess = parse_assist(
+            "结果：{\"subject\":\"汽车\",\"media\":\"人像\"} 完毕",
+            "minimax",
+        );
+        assert_eq!(guess.subject, "汽车");
+        assert_eq!(guess.media, "人像");
+        let junk = parse_assist("{\"subject\":\"飞船\",\"media\":\"随便\"}", "minimax");
+        assert_eq!(junk.subject, "未识别");
+        assert_eq!(junk.media, "照片");
+    }
+
+    #[test]
+    fn assist_skips_when_text_model_is_mock() {
+        let dir = tempdir().unwrap();
+        let png = write_png(dir.path(), "car.png", [20, 40, 80]);
+        let state = AppState::for_test(dir.path().join("lib"));
+        assert!(assist_classify(&state, &png).unwrap().is_none());
     }
 
     #[test]
     fn mine_rejects_missing_file() {
         let dir = tempdir().unwrap();
         let state = AppState::for_test(dir.path().join("lib"));
-        let err = mine_from_image(&state, dir.path().join("nope.jpg").display().to_string())
-            .unwrap_err();
+        let err =
+            mine_from_image(&state, dir.path().join("nope.jpg").display().to_string()).unwrap_err();
         assert!(err.contains("找不到图片"), "{err}");
     }
 

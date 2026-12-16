@@ -3,9 +3,8 @@ use crate::clip::ClipService;
 use crate::db::{self, DbResult};
 use crate::models::{DeleteAssetResult, Folder, ImportResult, LibraryInfo};
 use crate::pipeline::{
-    analyze_image, content_hash_file, guess_mime, is_image, is_media, is_video, write_thumbnail,
+    analyze_image, content_hash_file, guess_mime, image_dimensions, is_image, is_media, is_video,
 };
-use crate::video::{extract_keyframe, has_ffmpeg};
 use parking_lot::RwLock;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -63,6 +62,7 @@ fn collect_media_files(path: &Path) -> Result<Vec<PathBuf>, String> {
 
 pub struct AppState {
     pub library_path: PathBuf,
+    thumb_root: RwLock<PathBuf>,
     pub ai_mock_mode: bool,
     pub db_path: PathBuf,
     pub clip: Arc<ClipService>,
@@ -95,16 +95,18 @@ impl AppState {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(18765);
-        let ingest_token = std::env::var("INSPIREX_INGEST_TOKEN")
-            .unwrap_or_else(|_| "inspirex-local".to_string());
+        let ingest_token =
+            std::env::var("INSPIREX_INGEST_TOKEN").unwrap_or_else(|_| "inspirex-local".to_string());
         let ai_config_path = aisettings::config_file();
         let ai = RwLock::new(aisettings::load(&ai_config_path));
         let subscribe_poll_min = std::env::var("SUBSCRIBE_POLL_MIN")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(360);
+        let thumb_root = crate::thumb::resolve_thumb_root(&library_path);
         Self {
             library_path,
+            thumb_root: RwLock::new(thumb_root),
             ai_mock_mode,
             db_path,
             clip,
@@ -116,12 +118,17 @@ impl AppState {
         }
     }
 
+    pub fn thumb_root(&self) -> PathBuf {
+        self.thumb_root.read().clone()
+    }
+
     #[cfg(test)]
     pub fn for_test(library_path: PathBuf) -> Self {
         let db_path = library_path.join("inspirex.db");
         let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         Self {
             library_path: library_path.clone(),
+            thumb_root: RwLock::new(library_path.join("thumb-cache")),
             ai_mock_mode: true,
             db_path,
             clip: ClipService::from_env(&project_root),
@@ -160,12 +167,26 @@ pub fn library_info(state: &AppState) -> Result<LibraryInfo, String> {
     let asset_count = db::asset_count(&conn).map_err(|e| e.to_string())?;
     Ok(LibraryInfo {
         library_path: state.library_path.display().to_string(),
+        thumb_root: state.thumb_root().display().to_string(),
         ai_mock_mode: state.ai_mock_mode,
         asset_count,
         ingest_port: state.ingest_port,
         clip_model: state.clip.model_name().to_string(),
         image_gen_provider: crate::imagegen::effective_provider(state).to_string(),
     })
+}
+
+pub fn set_thumb_root(state: &AppState, path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("缩略图目录为空".into());
+    }
+    let root = PathBuf::from(trimmed);
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    crate::thumb::write_thumb_root_file(&root)?;
+    *state.thumb_root.write() = root.clone();
+    log::info!(target: "inspirex", "thumb_root path={}", root.display());
+    Ok(root.display().to_string())
 }
 
 pub fn create_folder(
@@ -295,9 +316,19 @@ pub fn import_paths_with(
         }
     }
 
-    let detail = format!("imported={imported} skipped={skipped} errors={}", errors.len());
-    db::insert_pipeline_run(&conn, &format!("{run_id}-done"), "import", "ok", &detail, &now)
-        .map_err(|e| e.to_string())?;
+    let detail = format!(
+        "imported={imported} skipped={skipped} errors={}",
+        errors.len()
+    );
+    db::insert_pipeline_run(
+        &conn,
+        &format!("{run_id}-done"),
+        "import",
+        "ok",
+        &detail,
+        &now,
+    )
+    .map_err(|e| e.to_string())?;
     log::info!(target: "inspirex", "import_done run_id={} {}", run_id, detail);
 
     Ok(ImportResult {
@@ -317,7 +348,9 @@ pub fn import_from_url(
     notes: Option<&str>,
     folder_id: Option<String>,
 ) -> Result<ImportResult, String> {
-    import_from_url_bytes(state, image_url, page_url, title, notes, folder_id, None, None, None, None)
+    import_from_url_bytes(
+        state, image_url, page_url, title, notes, folder_id, None, None, None, None,
+    )
 }
 
 pub fn import_from_url_bytes(
@@ -362,7 +395,13 @@ pub fn import_from_url_bytes(
 }
 
 fn ext_from_mime(mime: Option<&str>) -> Option<String> {
-    let m = mime.unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let m = mime
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     match m.as_str() {
         "image/jpeg" | "image/jpg" => Some("jpg".into()),
         "image/png" => Some("png".into()),
@@ -402,15 +441,9 @@ fn import_remote_bytes(
 }
 
 pub fn decode_image_base64(raw: &str) -> Result<Vec<u8>, String> {
-    let s = raw
-        .split(',')
-        .next_back()
-        .unwrap_or(raw)
-        .trim();
+    let s = raw.split(',').next_back().unwrap_or(raw).trim();
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s)
-        .or_else(|_| {
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD_NO_PAD, s)
-        })
+        .or_else(|_| base64::Engine::decode(&base64::engine::general_purpose::STANDARD_NO_PAD, s))
         .map_err(|e| format!("base64 解码失败: {e}"))
 }
 
@@ -524,74 +557,68 @@ fn import_one(
     )
     .map_err(|e| e.to_string())?;
 
-    let thumb_rel = format!("thumbs/{id}.jpg");
-    let thumb_abs = state.library_path.join(&thumb_rel);
     let mut width = None;
     let mut height = None;
     let mut dominant = None;
     let mut colors_json = None;
-    let mut embed_source = stored_abs.clone();
-
-    if video {
-        if has_ffmpeg() {
-            match extract_keyframe(&stored_abs, &thumb_abs) {
-                Ok(()) => {
-                    embed_source = thumb_abs.clone();
-                    if let Ok(meta_img) = analyze_image(&thumb_abs) {
-                        width = Some(meta_img.width as i64);
-                        height = Some(meta_img.height as i64);
-                        dominant = Some(meta_img.dominant_color.clone());
-                        colors_json =
-                            Some(serde_json::to_string(&meta_img.colors).unwrap_or_default());
-                    }
-                }
-                Err(e) => {
-                    log::warn!(target: "inspirex", "video_keyframe_fail id={} err={}", id, e);
-                }
+    let thumb_abs = if is_image(path) || video {
+        match crate::thumb::ensure_image_thumb(&stored_abs, &state.thumb_root(), 400) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                log::warn!(target: "inspirex", "thumb_fail id={} err={}", id, e);
+                None
             }
-        } else {
-            log::warn!(target: "inspirex", "ffmpeg missing; video id={} no thumb", id);
         }
-    } else if is_image(path) {
-        if let Ok(meta_img) = analyze_image(&stored_abs) {
-            width = Some(meta_img.width as i64);
-            height = Some(meta_img.height as i64);
+    } else {
+        None
+    };
+    if !video {
+        if let Ok((w, h)) = image_dimensions(&stored_abs) {
+            width = Some(w as i64);
+            height = Some(h as i64);
+        }
+    }
+    if let Some(thumb) = &thumb_abs {
+        if let Ok(meta_img) = analyze_image(thumb) {
+            if video {
+                width = Some(meta_img.width as i64);
+                height = Some(meta_img.height as i64);
+            }
             dominant = Some(meta_img.dominant_color.clone());
             colors_json = Some(serde_json::to_string(&meta_img.colors).unwrap_or_default());
         }
-        let _ = write_thumbnail(&stored_abs, &thumb_abs, 400);
     }
 
-    let clip_status = match state.clip.embed_image(&embed_source) {
-        Ok(emb) => {
-            let json = serde_json::to_string(&emb.vector).map_err(|e| e.to_string())?;
-            db::upsert_embedding(conn, &id, emb.vector.len(), &json, &emb.model, now)
-                .map_err(|e| e.to_string())?;
-            if state.ai_mock_mode {
-                "mock"
-            } else {
-                "ok"
+    let clip_status = match thumb_abs.as_ref() {
+        None => "pending",
+        Some(embed_source) => match state.clip.embed_image(embed_source) {
+            Ok(emb) => {
+                let json = serde_json::to_string(&emb.vector).map_err(|e| e.to_string())?;
+                db::upsert_embedding(conn, &id, emb.vector.len(), &json, &emb.model, now)
+                    .map_err(|e| e.to_string())?;
+                if state.ai_mock_mode {
+                    "mock"
+                } else {
+                    "ok"
+                }
             }
-        }
-        Err(e) => {
-            log::warn!(
-                target: "inspirex",
-                "embed_fail asset_id={} err={} → pending",
-                id,
-                e
-            );
-            "pending"
-        }
+            Err(e) => {
+                log::warn!(
+                    target: "inspirex",
+                    "embed_fail asset_id={} err={} → pending",
+                    id,
+                    e
+                );
+                "pending"
+            }
+        },
     };
 
+    let thumb_stored = thumb_abs.as_ref().map(|p| p.display().to_string());
     db::update_asset_pipeline(
         conn,
         &id,
-        if thumb_abs.exists() {
-            Some(thumb_rel.as_str())
-        } else {
-            None
-        },
+        thumb_stored.as_deref(),
         width,
         height,
         dominant.as_deref(),
@@ -679,6 +706,7 @@ mod tests {
         let lib = dir.path().join("Library");
         std::env::set_var("INSPIREX_LIBRARY_PATH", &lib);
         std::env::set_var("AI_MOCK_MODE", "true");
+        crate::thumb::isolate_thumb_root(dir.path());
         let state = AppState::from_env();
         state.ensure_dirs().unwrap();
 
@@ -731,6 +759,7 @@ mod tests {
         let lib = dir.path().join("Library");
         std::env::set_var("INSPIREX_LIBRARY_PATH", &lib);
         std::env::set_var("AI_MOCK_MODE", "true");
+        crate::thumb::isolate_thumb_root(dir.path());
         let state = AppState::from_env();
         state.ensure_dirs().unwrap();
 
@@ -752,7 +781,7 @@ mod tests {
 
     #[test]
     fn import_video_with_ffmpeg_keyframe() {
-        if !has_ffmpeg() {
+        if !crate::video::has_ffmpeg() {
             eprintln!("skip: no ffmpeg");
             return;
         }
@@ -760,6 +789,7 @@ mod tests {
         let lib = dir.path().join("Library");
         std::env::set_var("INSPIREX_LIBRARY_PATH", &lib);
         std::env::set_var("AI_MOCK_MODE", "true");
+        crate::thumb::isolate_thumb_root(dir.path());
         let state = AppState::from_env();
         state.ensure_dirs().unwrap();
 
