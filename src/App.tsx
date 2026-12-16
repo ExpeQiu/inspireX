@@ -1189,7 +1189,7 @@ function ZoomDock({
 
   useEffect(() => {
     const nearPx = 72;
-    const onMove = (e: MouseEvent) => {
+    const onMove = (e: globalThis.MouseEvent) => {
       const el = ref.current;
       if (!el) return;
       const box = el.getBoundingClientRect();
@@ -1295,6 +1295,8 @@ export default function App() {
     boot.mode !== "organize" || boot.organizeInbox !== false,
   );
   const [categorizedIds, setCategorizedIds] = useState<Set<string>>(() => new Set());
+  const [categorizedPaths, setCategorizedPaths] = useState<Set<string>>(() => new Set());
+  const [organizeLinked, setOrganizeLinked] = useState<ExternalItem[]>([]);
   const libAnchorRef = useRef<string | null>(null);
   const [photosPerson, setPhotosPerson] = useState<string | null>(null);
   const [photosPlace, setPhotosPlace] = useState<string | null>(null);
@@ -2456,10 +2458,33 @@ export default function App() {
     } catch (e) {
       console.warn("[inspirex]", { event: "categorized_ids_fail", err: String(e) });
     }
+    let pathIds: string[] = [];
+    try {
+      pathIds = await invoke<string[]>("list_categorized_paths");
+    } catch (e) {
+      console.warn("[inspirex]", { event: "categorized_paths_fail", err: String(e) });
+    }
+    const linkedMedia: ExternalItem[] = [];
+    try {
+      let offset = 0;
+      for (let page = 0; page < 30; page += 1) {
+        const linked = await invoke<ExternalListing>("list_all_linked_media", {
+          limit: 200,
+          offset,
+        });
+        linkedMedia.push(...linked.media.filter((item) => item.kind === "image"));
+        if (!linked.truncated || linked.media.length === 0) break;
+        offset += linked.media.length;
+      }
+    } catch (e) {
+      console.warn("[inspirex]", { event: "organize_linked_fail", err: String(e) });
+    }
     setInfo(lib);
     setAssets(list);
     setTags(tagList);
     setCategorizedIds(new Set(memberIds));
+    setCategorizedPaths(new Set(pathIds));
+    setOrganizeLinked(linkedMedia);
     setFolders(folds);
     setLibraryMedia([]);
     setLibraryMediaTruncated(false);
@@ -2490,17 +2515,45 @@ export default function App() {
   }, []);
 
   const organizeWithAi = useCallback(async () => {
-    const ids = libSelected.size > 0 ? [...libSelected] : selected ? [selected.id] : [];
-    if (ids.length === 0) {
-      setStatus("请先勾选一张或多张图片，再做 AI 打标");
+    const root = info?.libraryPath ?? "";
+    const taken = new Set(
+      assets
+        .filter((asset) => !isVideoFile(asset.filename))
+        .map((asset) => (root ? assetFile(root, asset.storedPath) : asset.storedPath)),
+    );
+    const poolAssets = assets.filter(
+      (asset) => !categorizedIds.has(asset.id) && !isVideoFile(asset.filename),
+    );
+    const poolPaths = organizeLinked
+      .filter(
+        (item) =>
+          item.kind === "image" && !categorizedPaths.has(item.path) && !taken.has(item.path),
+      )
+      .map((item) => item.path);
+    const pickedAssets = libSelected.size > 0 ? [...libSelected] : [];
+    const pickedPaths = [...browseSelected].filter((path) => poolPaths.includes(path));
+    let assetIds = pickedAssets;
+    let paths = pickedPaths;
+    if (assetIds.length + paths.length === 0 && selected && poolAssets.some((asset) => asset.id === selected.id)) {
+      assetIds = [selected.id];
+    }
+    if (assetIds.length + paths.length === 0) {
+      assetIds = poolAssets.map((asset) => asset.id);
+      paths = poolPaths;
+    }
+    if (assetIds.length + paths.length === 0) {
+      setStatus("没有可打标的图片");
       return;
     }
     setBusy(true);
     setOrganizeAction("ai");
-    setStatus(`AI 正在看勾选的 ${ids.length} 张图…`);
+    setStatus(
+      `AI 正在看 ${assetIds.length + paths.length} 张素材（入库 ${assetIds.length} · 链接 ${paths.length}）…`,
+    );
     try {
       const result = await invoke<OrganizeResult>("organize_subjects_ai", {
-        assetIds: ids,
+        assetIds,
+        paths,
         skip: readHiddenSubjectFolders(),
       });
       await applyOrganizeList();
@@ -2514,6 +2567,7 @@ export default function App() {
         categories: names,
       });
       setLibSelected(new Set());
+      setBrowseSelected(new Set());
       setStatus(
         names.length
           ? `已打标 ${result.tagged} 张，写入分类 ${names.join("、")} · run_id=${result.runId}`
@@ -2525,7 +2579,7 @@ export default function App() {
       setOrganizeAction("");
       setBusy(false);
     }
-  }, [libSelected, selected]);
+  }, [assets, browseSelected, categorizedIds, categorizedPaths, info?.libraryPath, libSelected, organizeLinked, selected]);
 
   const loadOrganize = useCallback(async () => {
     setBusy(true);
@@ -3377,14 +3431,14 @@ export default function App() {
     const anchor = libAnchorRef.current ?? toId;
     const i1 = ids.indexOf(anchor);
     const i2 = ids.indexOf(toId);
-    if (i1 < 0 || i2 < 0) {
-      setLibSelected(new Set([toId]));
-      libAnchorRef.current = toId;
-      return;
-    }
-    const lo = Math.min(i1, i2);
-    const hi = Math.max(i1, i2);
-    setLibSelected(new Set(ids.slice(lo, hi + 1)));
+    const slice =
+      i1 < 0 || i2 < 0 ? [toId] : ids.slice(Math.min(i1, i2), Math.max(i1, i2) + 1);
+    setLibSelected(
+      new Set(slice.filter((id) => !id.startsWith("path:")).map((id) => id.replace(/^asset:/, ""))),
+    );
+    setBrowseSelected(
+      new Set(slice.filter((id) => id.startsWith("path:")).map((id) => id.slice("path:".length))),
+    );
     libAnchorRef.current = toId;
   };
 
@@ -4201,8 +4255,18 @@ export default function App() {
     }
     if (mode === "organize") {
       if (organizeInbox) {
-        const n = assets.filter((a) => !categorizedIds.has(a.id) && !isVideoFile(a.filename)).length;
-        return `整理 · 未分类 · ${n} 张（勾选后 AI 打标，写入同名分类）`;
+        const stored = new Set(
+          assets
+            .filter((a) => !isVideoFile(a.filename))
+            .map((a) => (libraryRoot ? assetFile(libraryRoot, a.storedPath) : a.storedPath)),
+        );
+        const n =
+          assets.filter((a) => !categorizedIds.has(a.id) && !isVideoFile(a.filename)).length +
+          organizeLinked.filter(
+            (item) =>
+              item.kind === "image" && !categorizedPaths.has(item.path) && !stored.has(item.path),
+          ).length;
+        return `整理 · 未分类 · ${n} 张（全部素材；未勾选时 AI 打标处理这一整批）`;
       }
       const focus = organizeBucket ? `${organizeDim} · ${organizeBucket}` : organizeDim;
       return `整理 · ${focus} · 入库 ${assets.length}（主体 / 来源 / 媒体类型，以及格式 / 画幅 / 形态 / 色系；不移动原文件）`;
@@ -4274,6 +4338,9 @@ export default function App() {
     organizeBucket,
     organizeInbox,
     categorizedIds,
+    categorizedPaths,
+    organizeLinked,
+    libraryRoot,
     cloudPath,
     listing?.media.length,
     listing?.folders.length,
@@ -4474,13 +4541,21 @@ export default function App() {
   };
 
   const inboxAssets = assets.filter((a) => !categorizedIds.has(a.id) && !isVideoFile(a.filename));
-  const organizeVisibleIds = (
-    organizeInbox
-      ? inboxAssets
-      : organizeGroups(assets, organizeDim, organizeBucket).flatMap((group) => group.items)
-  ).map((a) => a.id);
+  const inboxAssetPaths = new Set(
+    inboxAssets.map((a) => (libraryRoot ? assetFile(libraryRoot, a.storedPath) : a.storedPath)),
+  );
+  const inboxLinked = organizeLinked.filter(
+    (item) =>
+      item.kind === "image" && !categorizedPaths.has(item.path) && !inboxAssetPaths.has(item.path),
+  );
+  const organizeVisibleIds = organizeInbox
+    ? [...inboxAssets.map((a) => a.id), ...inboxLinked.map((item) => `path:${item.path}`)]
+    : organizeGroups(assets, organizeDim, organizeBucket)
+        .flatMap((group) => group.items)
+        .map((a) => a.id);
   const gridThumbSide = thumbSideForScale(gridScale);
-  const selecting = browseSelected.size > 0 || libSelected.size > 0;
+  const selecting =
+    currentModule === "library" && (browseSelected.size > 0 || libSelected.size > 0);
   const mainStyle = {
     "--grid-min": `${Math.round((GRID_CELL_BASE * gridScale) / 100)}px`,
   } as CSSProperties;
@@ -4506,7 +4581,7 @@ export default function App() {
             }}
           >
             未分类
-            <span className="nav-count">{inboxAssets.length}</span>
+            <span className="nav-count">{inboxAssets.length + inboxLinked.length}</span>
           </button>
           {organizeSidebar.map((group) => (
             <NavSection
@@ -5985,15 +6060,11 @@ export default function App() {
           </section>
         ) : mode === "organize" ? (
           <section className="organize-board">
-            {assets.length === 0 ? (
-              <div className="empty">
-                <p>还没有入库图片。先在素材库导入，再回到这里勾选未分类图片做 AI 打标。</p>
-              </div>
-            ) : organizeInbox ? (
-              inboxAssets.length === 0 ? (
+            {organizeInbox ? (
+              inboxAssets.length + inboxLinked.length === 0 ? (
                 <div className="empty">
-                  <p>未分类的图片都已写入分类。</p>
-                  <p className="hint">侧栏可以按主体、格式等维度回看；新入库、还没进分类的图片会出现在这里。</p>
+                  <p>{assets.length === 0 && organizeLinked.length === 0 ? "还没有可打标的图片。" : "未分类的图片都已写入分类。"}</p>
+                  <p className="hint">这里包含入库图片和各来源链接图。未勾选时，AI 打标会处理这一整批，而不是只看当前分组。</p>
                 </div>
               ) : (
                 <div className="grid">
@@ -6040,7 +6111,55 @@ export default function App() {
                         />
                         <div className="card-meta">
                           <span className="name">{a.filename}</span>
-                          <span className="badge">未分类</span>
+                          <span className="badge">入库</span>
+                        </div>
+                      </button>
+                    </div>
+                  ))}
+                  {inboxLinked.map((item) => (
+                    <div
+                      key={item.path}
+                      className={`card ${picked?.path === item.path ? "card-active" : ""} ${browseSelected.has(item.path) ? "card-selected" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="card-check"
+                        title="勾选 / 取消（Shift 连选）"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const key = `path:${item.path}`;
+                          if (e.shiftKey) {
+                            selectOrganizeRange(key, organizeVisibleIds);
+                            return;
+                          }
+                          libAnchorRef.current = key;
+                          setBrowseSelected((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(item.path)) next.delete(item.path);
+                            else next.add(item.path);
+                            return next;
+                          });
+                        }}
+                      >
+                        {browseSelected.has(item.path) ? "✓" : ""}
+                      </button>
+                      <button
+                        type="button"
+                        className="card-body"
+                        title={item.path}
+                        onClick={(e) => {
+                          if (e.shiftKey) {
+                            selectOrganizeRange(`path:${item.path}`, organizeVisibleIds);
+                            return;
+                          }
+                          setSelected(null);
+                          setPicked(item);
+                        }}
+                      >
+                        <ExternalThumb item={item} />
+                        <div className="card-meta">
+                          <span className="name">{item.name}</span>
+                          <span className="badge">链接</span>
                         </div>
                       </button>
                     </div>
@@ -7035,7 +7154,7 @@ export default function App() {
           </section>
         )}
 
-        {browseSelected.size > 0 || libSelected.size > 0 ? (
+        {selecting ? (
           <div className="selection-bar" role="status">
             <span className="selection-count">
               已选 {browseSelected.size + libSelected.size}

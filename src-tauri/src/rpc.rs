@@ -576,21 +576,30 @@ pub fn set_asset_tags(state: &AppState, asset_id: String, tags: Vec<String>) -> 
     db::set_asset_tags(&conn, &asset_id, &tags).map_err(|e| e.to_string())
 }
 
-pub fn organize_library(state: &AppState) -> Result<crate::organize::OrganizeResult, String> {
-    crate::organize::organize_library(state)
+pub fn organize_library(
+    state: &AppState,
+    asset_ids: Option<&[String]>,
+) -> Result<crate::organize::OrganizeResult, String> {
+    crate::organize::organize_library(state, asset_ids)
 }
 
 pub fn organize_subjects_ai(
     state: &AppState,
     asset_ids: Option<&[String]>,
+    paths: Option<&[String]>,
     skip: &[String],
 ) -> Result<crate::organize::OrganizeResult, String> {
-    crate::organize::organize_subjects_ai(state, asset_ids, skip)
+    crate::organize::organize_subjects_ai(state, asset_ids, paths, skip)
 }
 
 pub fn list_categorized_asset_ids(state: &AppState) -> Result<Vec<String>, String> {
     let conn = state.open_db().map_err(|e| e.to_string())?;
     db::categorized_asset_ids(&conn).map_err(|e| e.to_string())
+}
+
+pub fn list_categorized_paths(state: &AppState) -> Result<Vec<String>, String> {
+    let conn = state.open_db().map_err(|e| e.to_string())?;
+    db::categorized_paths(&conn).map_err(|e| e.to_string())
 }
 
 pub fn sync_subject_folders(state: &AppState, skip: &[String]) -> Result<i64, String> {
@@ -1361,9 +1370,23 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             set_asset_tags(state, a.asset_id, a.tags)?;
             Ok(Value::Null)
         }
-        "organize_library" => json_ok(organize_library(state)?),
+        "organize_library" => {
+            let asset_ids = match args.get("assetIds").or_else(|| args.get("asset_ids")) {
+                Some(value) if !value.is_null() => Some(
+                    serde_json::from_value::<Vec<String>>(value.clone()).map_err(|e| e.to_string())?,
+                ),
+                _ => None,
+            };
+            json_ok(organize_library(state, asset_ids.as_deref())?)
+        }
         "organize_subjects_ai" => {
             let asset_ids = match args.get("assetIds").or_else(|| args.get("asset_ids")) {
+                Some(value) if !value.is_null() => Some(
+                    serde_json::from_value::<Vec<String>>(value.clone()).map_err(|e| e.to_string())?,
+                ),
+                _ => None,
+            };
+            let paths = match args.get("paths") {
                 Some(value) if !value.is_null() => Some(
                     serde_json::from_value::<Vec<String>>(value.clone()).map_err(|e| e.to_string())?,
                 ),
@@ -1375,8 +1398,14 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
                 }
                 _ => Vec::new(),
             };
-            json_ok(organize_subjects_ai(state, asset_ids.as_deref(), &skip)?)
+            json_ok(organize_subjects_ai(
+                state,
+                asset_ids.as_deref(),
+                paths.as_deref(),
+                &skip,
+            )?)
         }
+        "list_categorized_paths" => json_ok(list_categorized_paths(state)?),
         "list_categorized_asset_ids" => json_ok(list_categorized_asset_ids(state)?),
         "sync_subject_folders" => {
             let skip = match args.get("skip") {

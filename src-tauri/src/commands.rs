@@ -104,19 +104,22 @@ pub fn set_asset_tags(
 #[tauri::command]
 pub fn organize_library(
     state: State<'_, Arc<AppState>>,
+    asset_ids: Option<Vec<String>>,
 ) -> Result<crate::organize::OrganizeResult, String> {
-    rpc::organize_library(&state)
+    rpc::organize_library(&state, asset_ids.as_deref())
 }
 
 #[tauri::command]
 pub fn organize_subjects_ai(
     state: State<'_, Arc<AppState>>,
     asset_ids: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
     skip: Option<Vec<String>>,
 ) -> Result<crate::organize::OrganizeResult, String> {
     rpc::organize_subjects_ai(
         &state,
         asset_ids.as_deref(),
+        paths.as_deref(),
         skip.as_deref().unwrap_or(&[]),
     )
 }
@@ -126,6 +129,11 @@ pub fn list_categorized_asset_ids(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<String>, String> {
     rpc::list_categorized_asset_ids(&state)
+}
+
+#[tauri::command]
+pub fn list_categorized_paths(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
+    rpc::list_categorized_paths(&state)
 }
 
 #[tauri::command]

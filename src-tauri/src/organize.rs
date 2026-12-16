@@ -156,10 +156,23 @@ pub fn classify(
     out
 }
 
-pub fn organize_library(state: &AppState) -> Result<OrganizeResult, String> {
+pub fn organize_library(
+    state: &AppState,
+    asset_ids: Option<&[String]>,
+) -> Result<OrganizeResult, String> {
     let run_id = uuid::Uuid::new_v4().to_string();
     let mut conn = state.open_db().map_err(|e| e.to_string())?;
-    let assets = db::list_assets(&conn, None, 8000).map_err(|e| e.to_string())?;
+    let mut assets = db::list_assets(&conn, None, 8000).map_err(|e| e.to_string())?;
+    if let Some(ids) = asset_ids {
+        if ids.is_empty() {
+            return Err("没有可整理的入库图片。".into());
+        }
+        let keep: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        assets.retain(|asset| keep.contains(asset.id.as_str()));
+        if assets.is_empty() {
+            return Err("没有可整理的入库图片。".into());
+        }
+    }
     let scanned = assets.len() as i64;
     log::info!(
         target: "inspirex",
@@ -278,8 +291,6 @@ pub fn sync_subject_folders(state: &AppState, skip: &[String]) -> Result<i64, St
     Ok(linked)
 }
 
-const AI_SUBJECT_CAP: i64 = 40;
-
 fn ensure_root_folder(
     conn: &rusqlite::Connection,
     folders: &mut Vec<Folder>,
@@ -309,6 +320,7 @@ fn link_label_folders(
     conn: &rusqlite::Connection,
     groups: BTreeMap<String, Vec<String>>,
     skip: &[String],
+    kind: &str,
 ) -> Result<Vec<String>, String> {
     let mut folders = db::list_folders(conn).map_err(|e| e.to_string())?;
     let mut names = Vec::new();
@@ -320,7 +332,7 @@ fn link_label_folders(
         let folder_id = ensure_root_folder(conn, &mut folders, label)?;
         let items: Vec<(String, String)> = ids
             .into_iter()
-            .map(|id| ("asset".to_string(), id))
+            .map(|id| (kind.to_string(), id))
             .collect();
         db::add_folder_items(conn, &folder_id, &items).map_err(|e| e.to_string())?;
         names.push(label.to_string());
@@ -330,16 +342,18 @@ fn link_label_folders(
 }
 
 /// 看图识别主体内容，写成图片标签，并记成同名虚拟分类。
-/// `asset_ids` 为 `Some` 时只处理勾选的图片；空列表直接拒绝。不改规则归类，不移动原文件。
+/// `asset_ids` / `paths` 给出本批范围：入库图和链接原文件。两者都空则拒绝。
+/// 不改规则归类，不复制、不移动原文件。
 pub fn organize_subjects_ai(
     state: &AppState,
     asset_ids: Option<&[String]>,
+    paths: Option<&[String]>,
     skip_folders: &[String],
 ) -> Result<OrganizeResult, String> {
-    if let Some(ids) = asset_ids {
-        if ids.is_empty() {
-            return Err("请先勾选要打标的图片。".into());
-        }
+    let assets_empty = asset_ids.map(|ids| ids.is_empty()).unwrap_or(false);
+    let paths_empty = paths.map(|ids| ids.is_empty()).unwrap_or(true);
+    if asset_ids.is_some() && assets_empty && paths_empty {
+        return Err("没有可打标的图片。".into());
     }
     let run_id = uuid::Uuid::new_v4().to_string();
     let ep = state.ai_vision();
@@ -361,22 +375,20 @@ pub fn organize_subjects_ai(
             format != "视频"
         })
         .collect();
-    let scanned = images.len() as i64;
+    let path_list_len = paths.map(|ids| ids.len()).unwrap_or(0);
     log::info!(
         target: "inspirex",
-        "ai_tag_start run_id={} images={} provider={}",
+        "ai_tag_start run_id={} images={} paths={} provider={}",
         run_id,
-        scanned,
+        images.len(),
+        path_list_len,
         provider
     );
     let mut ai_used = 0i64;
     let mut recognized = 0i64;
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for asset in images {
-        if ai_used >= AI_SUBJECT_CAP {
-            break;
-        }
+    for asset in &images {
         let abs = state.library_path.join(&asset.stored_path);
         match crate::promptmine::tag_image_subjects(state, &abs) {
             Ok(Some(labels)) => {
@@ -410,7 +422,49 @@ pub fn organize_subjects_ai(
             ),
         }
     }
-    let categories = link_label_folders(&conn, groups, skip_folders)?;
+    let mut path_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let path_list = paths.unwrap_or(&[]);
+    for path in path_list {
+        let abs = std::path::PathBuf::from(path);
+        match crate::promptmine::tag_image_subjects(state, &abs) {
+            Ok(Some(labels)) => {
+                ai_used += 1;
+                if !labels.is_empty() {
+                    recognized += 1;
+                }
+                for label in &labels {
+                    *counts.entry(label.clone()).or_insert(0) += 1;
+                    path_groups
+                        .entry(label.clone())
+                        .or_default()
+                        .push(path.clone());
+                }
+                log::info!(
+                    target: "inspirex",
+                    "ai_tag_ok run_id={} path={} tags={}",
+                    run_id,
+                    path,
+                    labels.join(",")
+                );
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!(
+                target: "inspirex",
+                "ai_tag_fail run_id={} path={} err={}",
+                run_id,
+                path,
+                err
+            ),
+        }
+    }
+    let mut categories = link_label_folders(&conn, groups, skip_folders, "asset")?;
+    for name in link_label_folders(&conn, path_groups, skip_folders, "path")? {
+        if !categories.iter().any(|existing| existing == &name) {
+            categories.push(name);
+        }
+    }
+    categories.sort();
+    let scanned = images.len() as i64 + path_list.len() as i64;
     let buckets = counts
         .into_iter()
         .map(|(label, count)| OrganizeBucket {
@@ -429,7 +483,7 @@ pub fn organize_subjects_ai(
         categories.join(",")
     );
     if ai_used == 0 {
-        return Err("没有看成图。请确认素材是图片，且文本模型可以看图。".into());
+        return Err("没有看成图。请确认素材是图片，且图片识别模型可以看图。".into());
     }
     Ok(OrganizeResult {
         run_id,
@@ -1012,7 +1066,7 @@ mod tests {
         db::set_asset_tags(&conn, "a1", &["手工".into()]).unwrap();
         drop(conn);
 
-        let first = organize_library(&state).unwrap();
+        let first = organize_library(&state, None).unwrap();
         assert_eq!(first.scanned, 1);
         assert_eq!(first.tagged, 1);
         let conn = state.open_db().unwrap();
@@ -1027,12 +1081,50 @@ mod tests {
         assert!(tags.iter().any(|t| t == "整理/主体/未识别"));
         drop(conn);
 
-        organize_library(&state).unwrap();
+        organize_library(&state, None).unwrap();
         let tags = db::list_assets(&state.open_db().unwrap(), None, 10).unwrap()[0]
             .tags
             .clone();
         assert_eq!(tags.iter().filter(|t| *t == "手工").count(), 1);
         assert_eq!(tags.iter().filter(|t| t.starts_with("整理/")).count(), 7);
+    }
+
+    #[test]
+    fn organize_library_limits_to_given_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        let conn = state.open_db().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for (id, name) in [("a1", "one.png"), ("a2", "two.png")] {
+            db::insert_asset(
+                &conn,
+                id,
+                name,
+                None,
+                &format!("files/{id}.png"),
+                Some("image/png"),
+                Some(10),
+                &format!("hash-{id}"),
+                None,
+                None,
+                None,
+                "local",
+                None,
+                &now,
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let result = organize_library(&state, Some(&["a1".into()])).unwrap();
+        assert_eq!(result.scanned, 1);
+        let assets = db::list_assets(&state.open_db().unwrap(), None, 10).unwrap();
+        let a1 = assets.iter().find(|asset| asset.id == "a1").unwrap();
+        let a2 = assets.iter().find(|asset| asset.id == "a2").unwrap();
+        assert!(a1.tags.iter().any(|tag| tag.starts_with("整理/")));
+        assert!(!a2.tags.iter().any(|tag| tag.starts_with("整理/")));
+        let err = organize_library(&state, Some(&[])).unwrap_err();
+        assert!(err.contains("没有可整理"), "{err}");
     }
 
     #[test]
@@ -1069,7 +1161,7 @@ mod tests {
         assert!(tags.iter().any(|t| t == "整理/主体/未识别"));
         drop(conn);
 
-        organize_library(&state).unwrap();
+        organize_library(&state, None).unwrap();
         let tags = db::list_assets(&state.open_db().unwrap(), None, 10).unwrap()[0]
             .tags
             .clone();
@@ -1146,7 +1238,7 @@ mod tests {
     fn organize_subjects_ai_needs_text_model() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_test(dir.path().join("Library"));
-        let err = organize_subjects_ai(&state, None, &[]).unwrap_err();
+        let err = organize_subjects_ai(&state, None, None, &[]).unwrap_err();
         assert!(err.contains("图片识别"), "{err}");
     }
 
@@ -1154,8 +1246,8 @@ mod tests {
     fn organize_subjects_ai_rejects_empty_selection() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_test(dir.path().join("Library"));
-        let err = organize_subjects_ai(&state, Some(&[]), &[]).unwrap_err();
-        assert!(err.contains("勾选"), "{err}");
+        let err = organize_subjects_ai(&state, Some(&[]), None, &[]).unwrap_err();
+        assert!(err.contains("没有可打标"), "{err}");
     }
 
     #[test]
@@ -1186,7 +1278,7 @@ mod tests {
         groups.insert("跑车".into(), vec!["a1".into()]);
         groups.insert("汽车".into(), vec!["a1".into()]);
         groups.insert("隐藏".into(), vec!["a1".into()]);
-        let names = link_label_folders(&conn, groups, &["隐藏".into()]).unwrap();
+        let names = link_label_folders(&conn, groups, &["隐藏".into()], "asset").unwrap();
         assert_eq!(names, vec!["汽车".to_string(), "跑车".to_string()]);
         let members = db::categorized_asset_ids(&conn).unwrap();
         assert_eq!(members, vec!["a1".to_string()]);
@@ -1194,9 +1286,19 @@ mod tests {
             &conn,
             BTreeMap::from([("跑车".into(), vec!["a1".into()])]),
             &[],
+            "asset",
         )
         .unwrap();
+        let mut linked = BTreeMap::new();
+        linked.insert("风景".into(), vec!["/tmp/view.jpg".into()]);
+        link_label_folders(&conn, linked, &[], "path").unwrap();
+        let folders = db::list_folders(&conn).unwrap();
+        let scene = folders.iter().find(|f| f.name == "风景").unwrap();
+        let items = db::list_folder_items(&conn, &scene.id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, "path");
+        assert!(db::categorized_paths(&conn).unwrap().iter().any(|p| p == "/tmp/view.jpg"));
         assert_eq!(again, vec!["跑车".to_string()]);
-        assert_eq!(db::list_folders(&conn).unwrap().len(), 2);
+        assert_eq!(db::list_folders(&conn).unwrap().len(), 3);
     }
 }

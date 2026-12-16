@@ -315,13 +315,22 @@ pub struct FolderItemRow {
 
 /// 已经放进有效虚拟分类的入库图片。「未识别」不算分类，仍留在整理收件箱。
 pub fn categorized_asset_ids(conn: &Connection) -> DbResult<Vec<String>> {
+    categorized_refs(conn, "asset")
+}
+
+/// 已经放进有效虚拟分类的链接图路径。「未识别」不算分类。
+pub fn categorized_paths(conn: &Connection) -> DbResult<Vec<String>> {
+    categorized_refs(conn, "path")
+}
+
+fn categorized_refs(conn: &Connection, kind: &str) -> DbResult<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT fi.item_ref FROM folder_items fi
          JOIN folders f ON f.id = fi.folder_id
-         WHERE fi.kind = 'asset' AND f.name != '未识别'
+         WHERE fi.kind = ?1 AND f.name != '未识别'
          ORDER BY fi.item_ref",
     )?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let rows = stmt.query_map(params![kind], |r| r.get::<_, String>(0))?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 

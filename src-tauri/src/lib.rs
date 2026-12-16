@@ -173,6 +173,7 @@ pub fn run() {
             commands::organize_library,
             commands::organize_subjects_ai,
             commands::list_categorized_asset_ids,
+            commands::list_categorized_paths,
             commands::sync_subject_folders,
             commands::import_files,
             commands::import_url,
