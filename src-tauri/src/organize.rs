@@ -7,7 +7,8 @@ use crate::models::{Asset, Folder};
 use crate::pipeline::{cosine_similarity, parse_hex_color, MOCK_MODEL};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 pub const TAG_PREFIX: &str = "整理/";
 pub const DIM_SUBJECT: &str = "主体";
@@ -113,6 +114,13 @@ pub struct OrganizeBucket {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PathRuleTags {
+    pub path: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrganizeResult {
     pub run_id: String,
     pub scanned: i64,
@@ -126,6 +134,7 @@ pub struct OrganizeResult {
 }
 
 /// 返回 (维度, 标签)。主体先按文件名/笔记；画面识别在 `organize_library` 里补。
+/// `camera` 是 JPEG EXIF 的 Make/Model，没有则传 `None`。
 pub fn classify(
     filename: &str,
     mime: Option<&str>,
@@ -134,14 +143,17 @@ pub fn classify(
     dominant_color: Option<&str>,
     source_kind: &str,
     notes: Option<&str>,
+    camera: Option<&str>,
 ) -> Vec<(&'static str, &'static str)> {
     let format = format_label(filename, mime);
     let mut out = vec![
         (DIM_SUBJECT, subject_from_text(filename, notes)),
-        (DIM_SOURCE, source_label(source_kind)),
-        (DIM_MEDIA, media_type_label(filename, format, width, height)),
+        (DIM_SOURCE, source_for(source_kind, filename, camera)),
         (DIM_FORMAT, format),
     ];
+    for label in media_type_labels(filename, format, width, height) {
+        out.push((DIM_MEDIA, label));
+    }
     if let (Some(w), Some(h)) = (width, height) {
         if let Some(aspect) = aspect_label(w, h) {
             out.push((DIM_ASPECT, aspect));
@@ -159,6 +171,7 @@ pub fn classify(
 pub fn organize_library(
     state: &AppState,
     asset_ids: Option<&[String]>,
+    link_paths: Option<&[String]>,
 ) -> Result<OrganizeResult, String> {
     let run_id = uuid::Uuid::new_v4().to_string();
     let mut conn = state.open_db().map_err(|e| e.to_string())?;
@@ -173,7 +186,7 @@ pub fn organize_library(
             return Err("没有可整理的入库图片。".into());
         }
     }
-    let scanned = assets.len() as i64;
+    let mut scanned = assets.len() as i64;
     log::info!(
         target: "inspirex",
         "organize_start run_id={} scanned={}",
@@ -181,10 +194,25 @@ pub fn organize_library(
         scanned
     );
     let probes = subject_probes(state);
+    let vision = match vision_pack(state) {
+        VisionPackState::Ready(pack) => Some(pack),
+        VisionPackState::Skipped(reason) => {
+            log::info!(
+                target: "inspirex",
+                "organize_vision_skip run_id={} reason={}",
+                run_id,
+                reason
+            );
+            None
+        }
+    };
     let mut planned: Vec<(String, Vec<(String, String)>)> = Vec::with_capacity(assets.len());
     let mut via_clip = 0i64;
+    let mut via_vision = 0i64;
     let via_ai = 0i64;
     for asset in &assets {
+        let file = stored_file(state, asset);
+        let camera = jpeg_camera_hint(&file);
         let mut labels: Vec<(String, String)> = classify(
             &asset.filename,
             asset.mime.as_deref(),
@@ -193,6 +221,7 @@ pub fn organize_library(
             asset.dominant_color.as_deref(),
             &asset.source_kind,
             asset.notes.as_deref(),
+            camera.as_deref(),
         )
         .into_iter()
         .map(|(dim, label)| (dim.to_string(), label.to_string()))
@@ -205,6 +234,39 @@ pub fn organize_library(
                 labels.retain(|(dim, _)| dim != DIM_SUBJECT);
                 labels.push((DIM_SUBJECT.to_string(), hit.to_string()));
                 via_clip += 1;
+            }
+        }
+        if let Some(pack) = vision.as_ref() {
+            if labels_need_vision(&labels) {
+                if let Some(vector) = clip_vector(state, &conn, asset) {
+                    let document_score = cosine_similarity(&vector, &pack.document);
+                    let screenshot_score = cosine_similarity(&vector, &pack.screenshot);
+                    let channel_scores: Vec<(&str, f32)> = pack
+                        .channels
+                        .iter()
+                        .map(|(label, probe)| (*label, cosine_similarity(&vector, probe)))
+                        .collect();
+                    if refine_with_scores(
+                        &mut labels,
+                        document_score,
+                        screenshot_score,
+                        &channel_scores,
+                    ) {
+                        via_vision += 1;
+                        log::info!(
+                            target: "inspirex",
+                            "organize_vision run_id={} asset_id={} labels={}",
+                            run_id,
+                            asset.id,
+                            labels
+                                .iter()
+                                .filter(|(dim, _)| dim == DIM_SOURCE || dim == DIM_MEDIA)
+                                .map(|(dim, label)| format!("{dim}/{label}"))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        );
+                    }
+                }
             }
         }
         planned.push((asset.id.clone(), labels));
@@ -222,15 +284,40 @@ pub fn organize_library(
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
+    let dropped = forget_editor_cache(&conn)?;
+    if dropped > 0 {
+        log::info!(
+            target: "inspirex",
+            "organize_cache_skip run_id={} dropped={}",
+            run_id,
+            dropped
+        );
+    }
+    let mut redo: Vec<String> = db::list_rule_path_tags(&conn)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    if let Some(paths) = link_paths {
+        redo.extend(paths.iter().cloned());
+    }
+    if !redo.is_empty() {
+        let (n, extra) = tag_link_paths(state, &run_id, &redo)?;
+        scanned += n;
+        for (key, count) in extra {
+            *counts.entry(key).or_insert(0) += count;
+        }
+    }
     let buckets = bucket_list(counts);
     log::info!(
         target: "inspirex",
-        "organize_done run_id={} scanned={} tagged={} buckets={} subject_clip={} subject_ai={}",
+        "organize_done run_id={} scanned={} tagged={} buckets={} subject_clip={} vision_clip={} subject_ai={}",
         run_id,
         scanned,
         scanned,
         buckets.len(),
         via_clip,
+        via_vision,
         via_ai
     );
     Ok(OrganizeResult {
@@ -241,6 +328,190 @@ pub fn organize_library(
         ai_used: via_ai,
         categories: Vec::new(),
     })
+}
+
+const RULE_DIMS: [&str; 6] = [
+    DIM_SOURCE,
+    DIM_MEDIA,
+    DIM_FORMAT,
+    DIM_ASPECT,
+    DIM_FORM,
+    DIM_PALETTE,
+];
+
+/// 给未分类链接图写六维规则标签。不复制原文件，不改主体。
+fn tag_link_paths(
+    state: &AppState,
+    run_id: &str,
+    paths: &[String],
+) -> Result<(i64, BTreeMap<(String, String), i64>), String> {
+    let mut planned: Vec<(String, Vec<String>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in paths {
+        let path = raw.trim();
+        if path.is_empty() || !seen.insert(path.to_string()) {
+            continue;
+        }
+        let file = std::path::Path::new(path);
+        let name = file.file_name().and_then(|s| s.to_str()).unwrap_or(path);
+        if is_editor_cache(path)
+            || crate::pipeline::is_video(file)
+            || format_label(name, None) == "视频"
+        {
+            continue;
+        }
+        let (width, height, color) = look_at_link(state, file);
+        let camera = jpeg_camera_hint(file);
+        let labels: Vec<String> = classify(
+            name,
+            crate::pipeline::guess_mime(file),
+            width,
+            height,
+            color.as_deref(),
+            source_kind_for_path(file),
+            None,
+            camera.as_deref(),
+        )
+        .into_iter()
+        .filter(|(dim, _)| RULE_DIMS.iter().any(|item| item == dim))
+        .map(|(dim, label)| format!("{TAG_PREFIX}{dim}/{label}"))
+        .collect();
+        log::info!(
+            target: "inspirex",
+            "organize_link run_id={} path={} tags={}",
+            run_id,
+            path,
+            labels.len()
+        );
+        planned.push((path.to_string(), labels));
+        if planned.len() % 50 == 0 {
+            log::info!(
+                target: "inspirex",
+                "organize_link_progress run_id={} done={}",
+                run_id,
+                planned.len()
+            );
+        }
+    }
+    let conn = state.open_db().map_err(|e| e.to_string())?;
+    let mut counts: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for (path, names) in &planned {
+        db::replace_path_rule_tags(&conn, path, names).map_err(|e| e.to_string())?;
+        for name in names {
+            if let Some((dim, label)) = split_rule_tag(name) {
+                *counts.entry((dim, label)).or_insert(0) += 1;
+            }
+        }
+    }
+    log::info!(
+        target: "inspirex",
+        "organize_link_done run_id={} tagged={}",
+        run_id,
+        planned.len()
+    );
+    Ok((planned.len() as i64, counts))
+}
+
+pub fn list_rule_path_tags(state: &AppState) -> Result<Vec<PathRuleTags>, String> {
+    let conn = state.open_db().map_err(|e| e.to_string())?;
+    let rows = db::list_rule_path_tags(&conn).map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|(path, tags)| PathRuleTags { path, tags })
+        .collect())
+}
+
+fn split_rule_tag(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix(TAG_PREFIX)?;
+    let (dim, label) = rest.split_once('/')?;
+    if label.is_empty() || !RULE_DIMS.contains(&dim) {
+        return None;
+    }
+    Some((dim.to_string(), label.to_string()))
+}
+
+fn source_kind_for_path(path: &std::path::Path) -> &'static str {
+    let mut best: Option<(&'static str, usize)> = None;
+    for (kind, root) in crate::browse::linked_source_roots() {
+        if !path_under(path, &root) {
+            continue;
+        }
+        let len = root.as_os_str().len();
+        if best.map(|(_, n)| len > n).unwrap_or(true) {
+            best = Some((kind, len));
+        }
+    }
+    best.map(|(kind, _)| kind).unwrap_or("local")
+}
+
+fn path_under(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let path = path.to_string_lossy();
+    let root = root.to_string_lossy().trim_end_matches('/').to_string();
+    if root.is_empty() {
+        return false;
+    }
+    path.as_ref() == root || path.starts_with(&(root + "/"))
+}
+
+fn look_at_link(
+    state: &AppState,
+    path: &std::path::Path,
+) -> (Option<i64>, Option<i64>, Option<String>) {
+    if !path.is_file() {
+        return (None, None, None);
+    }
+    let pixels = probe_pixels(path);
+    let color = dominant_hex(state, path);
+    (pixels.map(|(w, _)| w), pixels.map(|(_, h)| h), color)
+}
+
+fn probe_pixels(path: &std::path::Path) -> Option<(i64, i64)> {
+    if let Ok((w, h)) = crate::pipeline::image_dimensions(path) {
+        if w > 0 && h > 0 {
+            return Some((w as i64, h as i64));
+        }
+    }
+    sips_pixels(path)
+}
+
+fn sips_pixels(path: &std::path::Path) -> Option<(i64, i64)> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("sips")
+            .args(["-g", "pixelWidth", "-g", "pixelHeight"])
+            .arg(path)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut width = None;
+        let mut height = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("pixelWidth:") {
+                width = rest.trim().parse::<i64>().ok();
+            } else if let Some(rest) = line.strip_prefix("pixelHeight:") {
+                height = rest.trim().parse::<i64>().ok();
+            }
+        }
+        match (width, height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn dominant_hex(state: &AppState, path: &std::path::Path) -> Option<String> {
+    let thumb = crate::thumb::ensure_image_thumb(path, &state.thumb_root(), 240).ok()?;
+    let meta = crate::pipeline::analyze_image(&thumb).ok()?;
+    Some(meta.dominant_color)
 }
 
 fn subject_bucket_label(tag: &str) -> Option<&str> {
@@ -554,42 +825,7 @@ fn clip_subject(
     if probes.is_empty() || state.clip.model_name() == MOCK_MODEL {
         return None;
     }
-    let vector = match db::get_embedding(conn, &asset.id).ok().flatten() {
-        Some((model, vector)) if model != MOCK_MODEL && !vector.is_empty() => vector,
-        _ => {
-            let abs = match asset.thumb_path.as_deref().filter(|s| !s.is_empty()) {
-                Some(tp) if tp.starts_with('/') => PathBuf::from(tp),
-                Some(tp) if state.library_path.join(tp).exists() => state.library_path.join(tp),
-                _ => {
-                    let stored = state.library_path.join(&asset.stored_path);
-                    match crate::thumb::ensure_image_thumb(&stored, &state.thumb_root(), 240) {
-                        Ok(thumb) => thumb,
-                        Err(err) => {
-                            log::info!(
-                                target: "inspirex",
-                                "organize_subject_skip asset_id={} err={}",
-                                asset.id,
-                                err
-                            );
-                            return None;
-                        }
-                    }
-                }
-            };
-            match state.clip.embed_image(&abs) {
-                Ok(emb) => emb.vector,
-                Err(err) => {
-                    log::info!(
-                        target: "inspirex",
-                        "organize_subject_skip asset_id={} err={}",
-                        asset.id,
-                        err
-                    );
-                    return None;
-                }
-            }
-        }
-    };
+    let vector = clip_vector(state, conn, asset)?;
     let mut best: Option<(&'static str, f32)> = None;
     for (label, probe) in probes {
         let score = cosine_similarity(&vector, probe);
@@ -650,45 +886,130 @@ fn source_label(kind: &str) -> &'static str {
         "ai" => "AI创作",
         "collect" => "收藏",
         "plugin" | "plugin_watch" | "web" | "rss" | "html_page" | "url_list" => "订阅",
+        "volumes" => "外置卷",
+        "hub" => "中转站",
+        "classify" | "photos" => "相册",
         _ => "本地",
     }
 }
 
-fn media_type_label(
-    filename: &str,
-    format: &'static str,
-    width: Option<i64>,
-    height: Option<i64>,
-) -> &'static str {
+fn is_place_source(label: &str) -> bool {
+    matches!(label, "本地" | "外置卷" | "中转站" | "相册")
+}
+
+/// 订阅、收藏、AI 创作保持入库方式。存放位置来源才按文件名和 EXIF 改写成渠道或手机拍摄。
+fn source_for(kind: &str, filename: &str, camera: Option<&str>) -> &'static str {
+    let shelf = source_label(kind);
+    if !is_place_source(shelf) {
+        return shelf;
+    }
     let name = filename.to_lowercase();
-    let video = format == "视频";
-    if video
-        && name_has_any(
-            &name,
-            &["录屏", "screen recording", "screencast", "screen-recording"],
-        )
-    {
-        return "录屏";
+    if let Some(channel) = channel_from_filename(&name) {
+        return channel;
     }
-    if video
-        && name_has_any(
-            &name,
-            &["慢动作", "slowmo", "slo-mo", "slomo", "slow-motion"],
-        )
-    {
-        return "慢动作";
+    if camera.is_some_and(is_phone_camera) {
+        return "手机拍摄";
     }
-    if video {
-        return "视频";
-    }
-    if format == "GIF" {
-        return "动图";
-    }
-    if ext_of(filename) == "livp" || name_has_any(&name, &["实况", "live photo", "livephoto"]) {
-        return "实况照片";
-    }
+    shelf
+}
+
+fn channel_from_filename(name: &str) -> Option<&'static str> {
     if name_has_any(
-        &name,
+        name,
+        &["mmexport", "wx_camera", "微信图片", "微信截图", "micromsg"],
+    ) || is_wechat_dated_export(name)
+    {
+        return Some("微信");
+    }
+    if name_has_any(name, &["微博", "weibo"]) {
+        return Some("微博");
+    }
+    if name_has_any(name, &["小红书", "xiaohongshu", "xhs_", "rednote"]) || is_xhs_spec_name(name)
+    {
+        return Some("小红书");
+    }
+    if is_screenshot_name(name) {
+        return None;
+    }
+    if name_has_any(name, &["img_", "dsc_", "pxl_"])
+        || matches!(ext_of(name).as_str(), "heic" | "heif")
+    {
+        return Some("手机拍摄");
+    }
+    None
+}
+
+fn is_document_name(name: &str) -> bool {
+    name_has_any(
+        name,
+        &[
+            "文档", "document", "合同", "文稿", "扫描件", "报告", "白皮书", "ppt", ".pdf", "docx",
+            "pptx",
+        ],
+    )
+}
+
+/// 剪映时间轴缓存帧，不是素材。
+fn is_editor_cache(path: &str) -> bool {
+    path.to_lowercase().contains("/framethumbnail/")
+}
+
+fn forget_editor_cache(conn: &rusqlite::Connection) -> Result<i64, String> {
+    let rows = db::list_rule_path_tags(conn).map_err(|e| e.to_string())?;
+    let mut dropped = 0i64;
+    for (path, _) in rows {
+        if !is_editor_cache(&path) {
+            continue;
+        }
+        db::replace_path_rule_tags(conn, &path, &[]).map_err(|e| e.to_string())?;
+        dropped += 1;
+    }
+    Ok(dropped)
+}
+
+/// 小红书存图规格：`_1_105_c`、`_1_102_o`、`_4_5005_c`、`_1_201_a`。
+fn is_xhs_spec_name(name: &str) -> bool {
+    let stem_end = name.rfind('.').unwrap_or(name.len());
+    let stem = name.as_bytes().get(..stem_end).unwrap_or(&[]);
+    let mut i = stem.len();
+    if i < 5 || !stem[i - 1].is_ascii_alphabetic() {
+        return false;
+    }
+    i -= 1;
+    if i == 0 || stem[i - 1] != b'_' {
+        return false;
+    }
+    i -= 1;
+    let mut digits = 0;
+    while i > 0 && stem[i - 1].is_ascii_digit() {
+        digits += 1;
+        i -= 1;
+    }
+    if digits == 0 || i == 0 || stem[i - 1] != b'_' {
+        return false;
+    }
+    i -= 1;
+    digits = 0;
+    while i > 0 && stem[i - 1].is_ascii_digit() {
+        digits += 1;
+        i -= 1;
+    }
+    digits > 0 && i > 0 && stem[i - 1] == b'_'
+}
+
+/// 微信电脑截图：`WX20221020-181818.png`。`wx` 后紧跟 8 位日期。
+fn is_wechat_dated_export(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.windows(10).any(|window| {
+        window[0] == b'w'
+            && window[1] == b'x'
+            && window[2..].iter().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn is_screenshot_name(name: &str) -> bool {
+    name_has_any(
+        name,
         &[
             "screenshot",
             "screen shot",
@@ -697,28 +1018,382 @@ fn media_type_label(
             "截图",
             "snip",
         ],
-    ) || (matches!(format, "PNG" | "WebP") && is_screen_px(width, height))
+    )
+}
+
+fn is_phone_camera(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "apple", "iphone", "huawei", "xiaomi", "samsung", "oppo", "vivo", "pixel", "google",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+}
+
+fn stored_file(state: &AppState, asset: &Asset) -> PathBuf {
+    let path = PathBuf::from(&asset.stored_path);
+    if path.is_absolute() {
+        path
+    } else {
+        state.library_path.join(path)
+    }
+}
+
+fn clip_vector(state: &AppState, conn: &rusqlite::Connection, asset: &Asset) -> Option<Vec<f32>> {
+    if state.clip.model_name() == MOCK_MODEL {
+        return None;
+    }
+    if let Some((model, vector)) = db::get_embedding(conn, &asset.id).ok().flatten() {
+        if model != MOCK_MODEL && !vector.is_empty() {
+            return Some(vector);
+        }
+    }
+    let abs = match asset.thumb_path.as_deref().filter(|s| !s.is_empty()) {
+        Some(tp) if tp.starts_with('/') => PathBuf::from(tp),
+        Some(tp) if state.library_path.join(tp).exists() => state.library_path.join(tp),
+        _ => {
+            let stored = stored_file(state, asset);
+            match crate::thumb::ensure_image_thumb(&stored, &state.thumb_root(), 240) {
+                Ok(thumb) => thumb,
+                Err(err) => {
+                    log::info!(
+                        target: "inspirex",
+                        "organize_subject_skip asset_id={} err={}",
+                        asset.id,
+                        err
+                    );
+                    return None;
+                }
+            }
+        }
+    };
+    match state.clip.embed_image(&abs) {
+        Ok(emb) => Some(emb.vector),
+        Err(err) => {
+            log::info!(
+                target: "inspirex",
+                "organize_subject_skip asset_id={} err={}",
+                asset.id,
+                err
+            );
+            None
+        }
+    }
+}
+
+struct VisionPack {
+    document: Vec<f32>,
+    screenshot: Vec<f32>,
+    channels: Vec<(&'static str, Vec<f32>)>,
+}
+
+enum VisionPackState {
+    Ready(VisionPack),
+    Skipped(&'static str),
+}
+
+fn vision_pack(state: &AppState) -> VisionPackState {
+    if state.clip.model_name() == MOCK_MODEL {
+        return VisionPackState::Skipped("mock");
+    }
+    let embed = |prompt: &str| state.clip.embed_text(prompt).map(|emb| emb.vector);
+    let (Ok(document), Ok(screenshot)) = (
+        embed("a screenshot of a document page with paragraphs of text"),
+        embed("a phone screenshot of an app"),
+    ) else {
+        return VisionPackState::Skipped("embed_fail");
+    };
+    let mut channels = Vec::new();
+    for (label, prompt) in [
+        ("小红书", "a screenshot of the Xiaohongshu app"),
+        ("微博", "a screenshot of Weibo"),
+        ("微信", "a screenshot of WeChat"),
+        ("本地", "an ordinary photograph"),
+    ] {
+        match embed(prompt) {
+            Ok(vector) => channels.push((label, vector)),
+            Err(err) => {
+                log::warn!(
+                    target: "inspirex",
+                    "organize_vision_prompt_fail label={} err={}",
+                    label,
+                    err
+                );
+                return VisionPackState::Skipped("embed_fail");
+            }
+        }
+    }
+    VisionPackState::Ready(VisionPack {
+        document,
+        screenshot,
+        channels,
+    })
+}
+
+fn labels_need_vision(labels: &[(String, String)]) -> bool {
+    let has_document = labels
+        .iter()
+        .any(|(dim, label)| dim == DIM_MEDIA && label == "文档");
+    let has_screenshot = labels
+        .iter()
+        .any(|(dim, label)| dim == DIM_MEDIA && label == "截屏");
+    let place = labels
+        .iter()
+        .any(|(dim, label)| dim == DIM_SOURCE && is_place_source(label));
+    (has_screenshot && !has_document) || place
+}
+
+/// 文档探针须过阈值且高于普通截屏。渠道探针须过阈值且高于普通照片。不推翻已命中的渠道或文档。
+fn refine_with_scores(
+    labels: &mut Vec<(String, String)>,
+    document_score: f32,
+    screenshot_score: f32,
+    channel_scores: &[(&str, f32)],
+) -> bool {
+    let mut changed = false;
+    let has_document = labels
+        .iter()
+        .any(|(dim, label)| dim == DIM_MEDIA && label == "文档");
+    if !has_document && document_score >= SUBJECT_MIN_SCORE && document_score > screenshot_score {
+        for (dim, label) in labels.iter_mut() {
+            if dim == DIM_MEDIA && label == "截屏" {
+                *label = "文档".to_string();
+                changed = true;
+            }
+        }
+    }
+    if let Some(hit) = winning_channel(channel_scores) {
+        for (dim, label) in labels.iter_mut() {
+            if dim == DIM_SOURCE && is_place_source(label) {
+                *label = hit.to_string();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let mut seen = Vec::new();
+        labels.retain(|item| {
+            if seen.contains(item) {
+                false
+            } else {
+                seen.push(item.clone());
+                true
+            }
+        });
+    }
+    changed
+}
+
+fn winning_channel<'a>(scores: &'a [(&'a str, f32)]) -> Option<&'a str> {
+    let mut best: Option<(&str, f32)> = None;
+    for (label, score) in scores {
+        if best.map(|(_, current)| *score > current).unwrap_or(true) {
+            best = Some((*label, *score));
+        }
+    }
+    best.filter(|(label, score)| *label != "本地" && *score >= SUBJECT_MIN_SCORE)
+        .map(|(label, _)| label)
+}
+
+/// 只读 JPEG APP1 里的 Make/Model。不是 JPEG、没有 EXIF 或读失败时返回 None。
+fn jpeg_camera_hint(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut marker = [0u8; 2];
+    file.read_exact(&mut marker).ok()?;
+    if marker != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut consumed = 2usize;
+    let limit = 256 * 1024;
+    loop {
+        if consumed > limit {
+            return None;
+        }
+        file.read_exact(&mut marker).ok()?;
+        consumed += 2;
+        if marker[0] != 0xFF {
+            return None;
+        }
+        while marker[1] == 0xFF {
+            let mut extra = [0u8; 1];
+            file.read_exact(&mut extra).ok()?;
+            consumed += 1;
+            marker[1] = extra[0];
+        }
+        if marker[1] == 0xD9 || marker[1] == 0xDA {
+            return None;
+        }
+        let mut len_buf = [0u8; 2];
+        file.read_exact(&mut len_buf).ok()?;
+        consumed += 2;
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len < 2 {
+            return None;
+        }
+        let payload = len - 2;
+        if marker[1] == 0xE1 {
+            let mut buf = vec![0u8; payload];
+            file.read_exact(&mut buf).ok()?;
+            if let Some(text) = exif_make_model(&buf) {
+                return Some(text);
+            }
+            consumed += payload;
+            continue;
+        }
+        file.seek(SeekFrom::Current(payload as i64)).ok()?;
+        consumed += payload;
+    }
+}
+
+fn exif_make_model(app1: &[u8]) -> Option<String> {
+    if app1.len() < 14 || &app1[..6] != b"Exif\0\0" {
+        return None;
+    }
+    let tiff = &app1[6..];
+    let (little, ifd) = tiff_ifd0(tiff)?;
+    let make = ifd_ascii(tiff, ifd, 0x010F, little);
+    let model = ifd_ascii(tiff, ifd, 0x0110, little);
+    let text = match (make, model) {
+        (Some(make), Some(model)) => format!("{make} {model}"),
+        (Some(make), None) => make,
+        (None, Some(model)) => model,
+        (None, None) => return None,
+    };
+    let text = text.trim().trim_matches('\0').trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn tiff_ifd0(tiff: &[u8]) -> Option<(bool, usize)> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if read_u16(tiff, 2, little)? != 42 {
+        return None;
+    }
+    Some((little, read_u32(tiff, 4, little)? as usize))
+}
+
+fn ifd_ascii(tiff: &[u8], ifd: usize, tag: u16, little: bool) -> Option<String> {
+    if ifd + 2 > tiff.len() {
+        return None;
+    }
+    let count = read_u16(tiff, ifd, little)? as usize;
+    let mut pos = ifd + 2;
+    for _ in 0..count {
+        if pos + 12 > tiff.len() {
+            return None;
+        }
+        let entry_tag = read_u16(tiff, pos, little)?;
+        let kind = read_u16(tiff, pos + 2, little)?;
+        let n = read_u32(tiff, pos + 4, little)? as usize;
+        if entry_tag == tag && kind == 2 && n > 0 {
+            let bytes = if n <= 4 {
+                tiff.get(pos + 8..pos + 8 + n)?
+            } else {
+                let offset = read_u32(tiff, pos + 8, little)? as usize;
+                tiff.get(offset..offset + n)?
+            };
+            let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+            return Some(String::from_utf8_lossy(&bytes[..end]).into_owned());
+        }
+        pos += 12;
+    }
+    None
+}
+
+fn read_u16(bytes: &[u8], offset: usize, little: bool) -> Option<u16> {
+    let raw: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
+    Some(if little {
+        u16::from_le_bytes(raw)
+    } else {
+        u16::from_be_bytes(raw)
+    })
+}
+
+fn read_u32(bytes: &[u8], offset: usize, little: bool) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(if little {
+        u32::from_le_bytes(raw)
+    } else {
+        u32::from_be_bytes(raw)
+    })
+}
+
+fn media_type_labels(
+    filename: &str,
+    format: &'static str,
+    width: Option<i64>,
+    height: Option<i64>,
+) -> Vec<&'static str> {
+    let name = filename.to_lowercase();
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<&'static str>, label: &'static str| {
+        if !out.contains(&label) {
+            out.push(label);
+        }
+    };
+    if format == "视频" {
+        push(&mut out, "视频");
+        if name_has_any(
+            &name,
+            &["录屏", "screen recording", "screencast", "screen-recording"],
+        ) {
+            push(&mut out, "录屏");
+        }
+        if name_has_any(
+            &name,
+            &["慢动作", "slowmo", "slo-mo", "slomo", "slow-motion"],
+        ) {
+            push(&mut out, "慢动作");
+        }
+        return out;
+    }
+    if format == "GIF" {
+        push(&mut out, "动图");
+        return out;
+    }
+    if ext_of(filename) == "livp" || name_has_any(&name, &["实况", "live photo", "livephoto"]) {
+        push(&mut out, "实况照片");
+    } else {
+        push(&mut out, "照片");
+    }
+    let document = is_document_name(&name);
+    if document {
+        push(&mut out, "文档");
+    }
+    if !document
+        && (is_screenshot_name(&name)
+            || (matches!(format, "PNG" | "WebP") && is_screen_px(width, height)))
     {
-        return "截屏";
+        push(&mut out, "截屏");
     }
     if name_has_any(&name, &["自拍", "selfie"]) {
-        return "自拍";
+        push(&mut out, "自拍");
     }
     if name_has_any(&name, &["人像", "portrait"]) {
-        return "人像";
+        push(&mut out, "人像");
     }
     if name_has_any(&name, &["长曝光", "long exposure", "longexposure"]) {
-        return "长曝光";
+        push(&mut out, "长曝光");
     }
     if name_has_any(&name, &["全景", "pano", "panorama"])
         || matches!((width, height), (Some(w), Some(h)) if aspect_label(w, h) == Some("超宽"))
     {
-        return "全景照片";
+        push(&mut out, "全景照片");
     }
     if name_has_any(&name, &["连拍", "burst"]) {
-        return "连拍快照";
+        push(&mut out, "连拍快照");
     }
-    "照片"
+    out
 }
 
 fn ext_of(filename: &str) -> String {
@@ -907,7 +1582,7 @@ mod tests {
         h: Option<i64>,
         color: Option<&str>,
     ) -> Vec<String> {
-        classify(filename, mime, w, h, color, "local", None)
+        classify(filename, mime, w, h, color, "local", None, None)
             .into_iter()
             .map(|(d, l)| format!("{d}/{l}"))
             .collect()
@@ -941,6 +1616,7 @@ mod tests {
             None,
             "ai",
             Some("a red sports car"),
+            None,
         );
         let car: Vec<_> = car.into_iter().map(|(d, l)| format!("{d}/{l}")).collect();
         assert!(car.iter().any(|t| t == "主体/汽车"));
@@ -952,6 +1628,7 @@ mod tests {
             None,
             "plugin",
             Some("https://www.pinterest.com/board/%E8%B7%91%E8%BB%8A/ 概念车"),
+            None,
         );
         assert!(board.iter().any(|(_, l)| *l == "汽车"));
         assert!(board.iter().any(|(_, l)| *l == "订阅"));
@@ -970,6 +1647,7 @@ mod tests {
             None,
             "collect",
             None,
+            None,
         );
         assert!(collect.iter().any(|(_, l)| *l == "收藏"));
         assert!(collect.iter().any(|(_, l)| *l == "视频"));
@@ -985,9 +1663,267 @@ mod tests {
             None,
         );
         assert!(shot.iter().any(|t| t == "形态/截图"));
+        assert!(shot.iter().any(|t| t == "媒体类型/截屏"));
+        assert!(!shot.iter().any(|t| t == "媒体类型/文档"));
         let icon = labels("app.png", Some("image/png"), Some(128), Some(128), None);
         assert!(icon.iter().any(|t| t == "形态/图标"));
         assert!(icon.iter().any(|t| t == "画幅/方图"));
+    }
+
+    #[test]
+    fn file_traces_split_document_and_channels() {
+        let wechat = labels(
+            "mmexport1700000000.jpg",
+            Some("image/jpeg"),
+            Some(800),
+            Some(1200),
+            None,
+        );
+        assert!(wechat.iter().any(|t| t == "来源/微信"));
+        let doc = labels("合同截图.png", Some("image/png"), Some(800), Some(1200), None);
+        assert!(doc.iter().any(|t| t == "媒体类型/文档"));
+        assert!(!doc.iter().any(|t| t == "媒体类型/截屏"));
+        assert!(doc.iter().any(|t| t == "形态/截图"));
+        let phone = labels("IMG_0001.HEIC", Some("image/heic"), Some(1080), Some(1920), None);
+        assert!(phone.iter().any(|t| t == "来源/手机拍摄"));
+        let weibo = labels("weibo_2024.jpg", Some("image/jpeg"), None, None, None);
+        assert!(weibo.iter().any(|t| t == "来源/微博"));
+        let xhs = labels("xiaohongshu_note.jpg", Some("image/jpeg"), None, None, None);
+        assert!(xhs.iter().any(|t| t == "来源/小红书"));
+        let subscribed = classify(
+            "mmexport1700000000.jpg",
+            Some("image/jpeg"),
+            None,
+            None,
+            None,
+            "plugin",
+            None,
+            None,
+        );
+        assert!(subscribed.iter().any(|(_, label)| *label == "订阅"));
+        assert!(!subscribed.iter().any(|(_, label)| *label == "微信"));
+        let canon = classify(
+            "photo.jpg",
+            Some("image/jpeg"),
+            None,
+            None,
+            None,
+            "local",
+            None,
+            Some("Canon EOS 5D"),
+        );
+        assert!(canon.iter().any(|(_, label)| *label == "本地"));
+        let iphone = classify(
+            "photo.jpg",
+            Some("image/jpeg"),
+            None,
+            None,
+            None,
+            "volumes",
+            None,
+            Some("Apple iPhone 15"),
+        );
+        assert!(iphone.iter().any(|(_, label)| *label == "手机拍摄"));
+    }
+
+    #[test]
+    fn disk_patterns_mark_reports_xhs_and_wechat_exports() {
+        let report = labels(
+            "全球开源生态洞察报告（2024年）0000.jpg",
+            Some("image/jpeg"),
+            None,
+            None,
+            None,
+        );
+        assert!(report.iter().any(|tag| tag == "媒体类型/文档"));
+        assert!(report.iter().any(|tag| tag == "来源/本地"));
+        let paper = labels(
+            "2024整车安全渗透测试白皮书0000.jpg",
+            Some("image/jpeg"),
+            None,
+            None,
+            None,
+        );
+        assert!(paper.iter().any(|tag| tag == "媒体类型/文档"));
+        let slides = labels(
+            "雷军2024年度演讲PPT0000.jpg",
+            Some("image/jpeg"),
+            None,
+            None,
+            None,
+        );
+        assert!(slides.iter().any(|tag| tag == "媒体类型/文档"));
+        let xhs = labels(
+            "D51F5A05-7E30-4E9C-B155-928402FF1E31_1_105_c.jpeg",
+            Some("image/jpeg"),
+            None,
+            None,
+            None,
+        );
+        assert!(xhs.iter().any(|tag| tag == "来源/小红书"));
+        assert!(!xhs.iter().any(|tag| tag == "媒体类型/文档"));
+        for name in [
+            "056CD92D-07AE-49FD-9057-D9378D1C5F02_1_102_o.jpeg",
+            "note_4_5005_c.jpeg",
+            "note_1_201_a.jpeg",
+        ] {
+            let got = labels(name, Some("image/jpeg"), None, None, None);
+            assert!(got.iter().any(|tag| tag == "来源/小红书"), "{name}");
+        }
+        let wx = labels(
+            "WX20221020-181818.png",
+            Some("image/png"),
+            Some(800),
+            Some(600),
+            None,
+        );
+        assert!(wx.iter().any(|tag| tag == "来源/微信"));
+        let plain = labels("wxnote.png", Some("image/png"), None, None, None);
+        assert!(plain.iter().any(|tag| tag == "来源/本地"));
+        assert!(!plain.iter().any(|tag| tag == "媒体类型/文档"));
+    }
+
+    #[test]
+    fn organize_drops_editor_cache_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        let cache = "/Volumes/Q-V-P/源素材/CapCut/User Data/Cache/frameThumbnail/a/0.png";
+        let conn = state.open_db().unwrap();
+        db::replace_path_rule_tags(
+            &conn,
+            cache,
+            &["整理/来源/外置卷".into(), "整理/媒体类型/照片".into()],
+        )
+        .unwrap();
+        drop(conn);
+        organize_library(&state, None, Some(&[cache.to_string()])).unwrap();
+        let left = db::list_rule_path_tags(&state.open_db().unwrap()).unwrap();
+        assert!(left.iter().all(|(path, _)| path != cache));
+    }
+
+    #[test]
+    fn vision_scores_promote_document_only_when_stronger() {
+        let mut strong = vec![
+            ("媒体类型".into(), "截屏".into()),
+            ("媒体类型".into(), "照片".into()),
+            ("来源".into(), "本地".into()),
+        ];
+        assert!(refine_with_scores(
+            &mut strong,
+            0.4,
+            0.1,
+            &[("小红书", 0.1), ("本地", 0.5)]
+        ));
+        assert!(strong.iter().any(|(_, label)| label == "文档"));
+        assert!(!strong.iter().any(|(_, label)| label == "截屏"));
+        assert!(strong.iter().any(|(_, label)| label == "本地"));
+
+        let mut weak = vec![
+            ("媒体类型".into(), "截屏".into()),
+            ("来源".into(), "本地".into()),
+        ];
+        assert!(!refine_with_scores(
+            &mut weak,
+            0.1,
+            0.4,
+            &[("微信", 0.1), ("本地", 0.9)]
+        ));
+        assert!(weak.iter().any(|(_, label)| label == "截屏"));
+        assert!(weak.iter().any(|(_, label)| label == "本地"));
+
+        let mut channel = vec![
+            ("来源".into(), "外置卷".into()),
+            ("媒体类型".into(), "照片".into()),
+        ];
+        assert!(refine_with_scores(
+            &mut channel,
+            0.0,
+            1.0,
+            &[("微博", 0.3), ("本地", 0.2)]
+        ));
+        assert!(channel.iter().any(|(_, label)| label == "微博"));
+    }
+
+    #[test]
+    fn jpeg_exif_make_model_marks_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        std::fs::write(&path, sample_jpeg_with_exif()).unwrap();
+        let hint = jpeg_camera_hint(&path).unwrap();
+        assert_eq!(hint, "Apple iPhone");
+        assert!(is_phone_camera(&hint));
+        let plain = dir.path().join("plain.png");
+        std::fs::write(&plain, b"not a jpeg").unwrap();
+        assert!(jpeg_camera_hint(&plain).is_none());
+    }
+
+    fn sample_jpeg_with_exif() -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        let make = b"Apple\0";
+        let model = b"iPhone\0";
+        let make_at = 38u32;
+        let model_at = make_at + make.len() as u32;
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(make.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&make_at.to_le_bytes());
+        tiff.extend_from_slice(&0x0110u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(model.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&model_at.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(make);
+        tiff.extend_from_slice(model);
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&tiff);
+        let len = (app1.len() + 2) as u16;
+        let decoy = b"notex!";
+        let decoy_len = (decoy.len() + 2) as u16;
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&decoy_len.to_be_bytes());
+        jpeg.extend_from_slice(decoy);
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&len.to_be_bytes());
+        jpeg.extend_from_slice(&app1);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn mock_clip_keeps_screenshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        assert!(matches!(vision_pack(&state), VisionPackState::Skipped("mock")));
+        let conn = state.open_db().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db::insert_asset(
+            &conn,
+            "shot",
+            "Screenshot.png",
+            None,
+            "files/shot.png",
+            Some("image/png"),
+            Some(10),
+            "hash-shot",
+            None,
+            None,
+            None,
+            "local",
+            None,
+            &now,
+        )
+        .unwrap();
+        drop(conn);
+        organize_library(&state, None, None).unwrap();
+        let tags = db::list_assets(&state.open_db().unwrap(), None, 10).unwrap()[0]
+            .tags
+            .clone();
+        assert!(tags.iter().any(|tag| tag == "整理/媒体类型/截屏"));
+        assert!(!tags.iter().any(|tag| tag == "整理/媒体类型/文档"));
     }
 
     #[test]
@@ -1067,7 +2003,7 @@ mod tests {
         db::set_asset_tags(&conn, "a1", &["手工".into()]).unwrap();
         drop(conn);
 
-        let first = organize_library(&state, None).unwrap();
+        let first = organize_library(&state, None, None).unwrap();
         assert_eq!(first.scanned, 1);
         assert_eq!(first.tagged, 1);
         let conn = state.open_db().unwrap();
@@ -1079,15 +2015,16 @@ mod tests {
         assert!(tags.iter().any(|t| t == "整理/色系/冷色"));
         assert!(tags.iter().any(|t| t == "整理/来源/本地"));
         assert!(tags.iter().any(|t| t == "整理/媒体类型/截屏"));
+        assert!(tags.iter().any(|t| t == "整理/媒体类型/照片"));
         assert!(tags.iter().any(|t| t == "整理/主体/未识别"));
         drop(conn);
 
-        organize_library(&state, None).unwrap();
+        organize_library(&state, None, None).unwrap();
         let tags = db::list_assets(&state.open_db().unwrap(), None, 10).unwrap()[0]
             .tags
             .clone();
         assert_eq!(tags.iter().filter(|t| *t == "手工").count(), 1);
-        assert_eq!(tags.iter().filter(|t| t.starts_with("整理/")).count(), 7);
+        assert_eq!(tags.iter().filter(|t| t.starts_with("整理/")).count(), 8);
     }
 
     #[test]
@@ -1117,14 +2054,14 @@ mod tests {
         }
         drop(conn);
 
-        let result = organize_library(&state, Some(&["a1".into()])).unwrap();
+        let result = organize_library(&state, Some(&["a1".into()]), None).unwrap();
         assert_eq!(result.scanned, 1);
         let assets = db::list_assets(&state.open_db().unwrap(), None, 10).unwrap();
         let a1 = assets.iter().find(|asset| asset.id == "a1").unwrap();
         let a2 = assets.iter().find(|asset| asset.id == "a2").unwrap();
         assert!(a1.tags.iter().any(|tag| tag.starts_with("整理/")));
         assert!(!a2.tags.iter().any(|tag| tag.starts_with("整理/")));
-        let err = organize_library(&state, Some(&[])).unwrap_err();
+        let err = organize_library(&state, Some(&[]), None).unwrap_err();
         assert!(err.contains("没有可整理"), "{err}");
     }
 
@@ -1162,7 +2099,7 @@ mod tests {
         assert!(tags.iter().any(|t| t == "整理/主体/未识别"));
         drop(conn);
 
-        organize_library(&state, None).unwrap();
+        organize_library(&state, None, None).unwrap();
         let tags = db::list_assets(&state.open_db().unwrap(), None, 10).unwrap()[0]
             .tags
             .clone();
@@ -1301,5 +2238,44 @@ mod tests {
         assert!(db::categorized_paths(&conn).unwrap().iter().any(|p| p == "/tmp/view.jpg"));
         assert_eq!(again, vec!["跑车".to_string()]);
         assert_eq!(db::list_folders(&conn).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn link_screenshot_matches_several_buckets() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_test(dir.path().join("Library"));
+        let file = dir.path().join("Screenshot.png");
+        let image: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> =
+            image::ImageBuffer::from_fn(32, 16, |_, _| image::Rgb([200, 40, 20]));
+        image.save(&file).unwrap();
+        let path = file.display().to_string();
+        let conn = state.open_db().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db::upsert_path_mark(&conn, &path, "手工", 1, &now).unwrap();
+        drop(conn);
+
+        let result = organize_library(&state, None, Some(&[path.clone()])).unwrap();
+        assert_eq!(result.tagged, 1);
+        let conn = state.open_db().unwrap();
+        let marks = db::list_path_marks_for_key(&conn, &path).unwrap();
+        let names: Vec<_> = marks.into_iter().map(|(name, _)| name).collect();
+        assert!(names.iter().any(|t| t == "手工"));
+        assert!(names.iter().any(|t| t == "整理/来源/本地"));
+        assert!(names.iter().any(|t| t == "整理/格式/PNG"));
+        assert!(names.iter().any(|t| t == "整理/画幅/横图"));
+        assert!(names.iter().any(|t| t == "整理/形态/截图"));
+        assert!(names.iter().any(|t| t == "整理/媒体类型/照片"));
+        assert!(names.iter().any(|t| t == "整理/媒体类型/截屏"));
+        assert!(names.iter().any(|t| t == "整理/色系/暖色"));
+        assert!(!names.iter().any(|t| t.starts_with("整理/主体/")));
+        drop(conn);
+
+        organize_library(&state, None, Some(&[path.clone()])).unwrap();
+        let names = db::list_path_marks_for_key(&state.open_db().unwrap(), &path).unwrap();
+        assert_eq!(names.iter().filter(|(name, _)| name == "手工").count(), 1);
+        assert_eq!(
+            names.iter().filter(|(name, _)| name == "整理/格式/PNG").count(),
+            1
+        );
     }
 }

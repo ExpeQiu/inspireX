@@ -704,6 +704,55 @@ pub fn replace_organize_dims(
     set_asset_tags(conn, asset_id, &next)
 }
 
+const PATH_RULE_DIMS: [&str; 6] = ["来源", "媒体类型", "格式", "画幅", "形态", "色系"];
+
+fn is_path_rule_tag(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("整理/") else {
+        return false;
+    };
+    let Some((dim, label)) = rest.split_once('/') else {
+        return false;
+    };
+    !label.is_empty() && PATH_RULE_DIMS.contains(&dim)
+}
+
+/// 重跑链接图的六维规则标签。不改主体、AI 标和手工标记。
+pub fn replace_path_rule_tags(conn: &Connection, source_key: &str, names: &[String]) -> DbResult<()> {
+    let existing = list_path_marks_for_key(conn, source_key)?;
+    for (name, _) in existing {
+        if is_path_rule_tag(&name) {
+            delete_path_mark(conn, source_key, &name)?;
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    for name in names {
+        if is_path_rule_tag(name) {
+            upsert_path_mark(conn, source_key, name, 0, &now)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn list_rule_path_tags(conn: &Connection) -> DbResult<Vec<(String, Vec<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_key, tag_name FROM path_marks WHERE tag_name LIKE '整理/%' ORDER BY source_key, tag_name",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+    for row in rows {
+        let (key, tag) = row?;
+        if !is_path_rule_tag(&tag) {
+            continue;
+        }
+        if let Some((_, tags)) = grouped.iter_mut().find(|(path, _)| path == &key) {
+            tags.push(tag);
+        } else {
+            grouped.push((key, vec![tag]));
+        }
+    }
+    Ok(grouped)
+}
+
 /// 去掉指定前缀的自动标签，再写入新的一组。其余标签原样保留。
 pub fn replace_prefixed_tags(
     conn: &Connection,

@@ -112,6 +112,18 @@ echo "[verify] 子页面路由"
 node scripts/check-routes.mjs
 ok "app routes"
 
+echo "[verify] 批量标签合并"
+node --experimental-strip-types scripts/batch-tags.test.mjs
+ok "batch tags"
+
+echo "[verify] 素材库隐藏名单"
+node --experimental-strip-types scripts/library-hidden.test.mjs
+ok "library hidden"
+
+echo "[verify] 框选多选"
+node --experimental-strip-types scripts/marquee.test.mjs
+ok "marquee"
+
 echo "[verify] inspirex CLI --demo"
 bash "$ROOT/cli/verify.sh"
 ok "inspirex CLI"

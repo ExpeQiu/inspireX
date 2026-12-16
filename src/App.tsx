@@ -1,7 +1,5 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -14,6 +12,28 @@ import {
 } from "react";
 import { convertFileSrc, hasTauriIpc, invoke, thumbSrc } from "./bridge";
 import { pickDirectory, pickFiles, splitPathList } from "./desktop";
+import { catalogTagsToCreate, mergeTagNames } from "./batchTags";
+import {
+  clientBox,
+  coveredPicks,
+  marqueeShouldArm,
+  selectionAfterMarquee,
+  type ClientBox,
+  type PickRect,
+} from "./marquee";
+import {
+  concealAction,
+  concealTargets,
+  hideItems,
+  isHiddenAsset,
+  isHiddenPath,
+  omitHiddenAssets,
+  omitHiddenPaths,
+  parseHidden,
+  showItems,
+  type HiddenLibrary,
+} from "./libraryHidden";
+import { BatchTagDialog } from "./BatchTagDialog";
 import { FolderPicker, type FolderPickerKind } from "./FolderPicker";
 import {
   LinkedFolderFilterDialog,
@@ -27,11 +47,9 @@ import {
   defaultBrowsePath,
   folderPath,
   ORGANIZE_DIMS,
-  parseAppHref,
   parseAppUrl,
   parseOrganizeDim,
   PATHS,
-  promptCategoryPath,
   sameRoute,
   toHref,
   type BrowseKind,
@@ -41,6 +59,30 @@ import {
 } from "./routes";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
+import { CloudView } from "./views/CloudView";
+import {
+  CollectView,
+  collectCardCopy,
+  collectIsVideo,
+  collectSourceGroups,
+  collectSourceOf,
+} from "./views/CollectView";
+import {
+  SubscribeView,
+  isPinterestUrl,
+  sourceKindLabel,
+  type SubscribeKind,
+} from "./views/SubscribeView";
+import { GenerateView as GenerateScreen } from "./views/GenerateView";
+import {
+  ExternalThumb,
+  GRID_CELL_BASE,
+  GridScaleContext,
+  RatioThumb,
+  thumbSideForScale,
+  type ExternalItem,
+  type ExternalListing,
+} from "./views/ExternalThumb";
 import "./App.css";
 
 type FolderPickerState = {
@@ -191,20 +233,6 @@ type MinedPrompt = {
   provider: string;
 };
 
-type ExternalKind = "folder" | "image" | "video";
-
-type ExternalItem = {
-  path: string;
-  name: string;
-  kind: ExternalKind;
-  fileSize?: number | null;
-  modifiedAt?: number | null;
-  mime?: string | null;
-  people?: string[];
-  place?: string | null;
-  keywords?: string[];
-};
-
 type PhotosTaxonomyItem = { name: string; count: number };
 type PhotosTaxonomy = {
   libraryPath: string;
@@ -213,16 +241,6 @@ type PhotosTaxonomy = {
   keywords: PhotosTaxonomyItem[];
   available: boolean;
   detail?: string | null;
-};
-
-type ExternalListing = {
-  root: string;
-  path: string;
-  parent?: string | null;
-  folders: ExternalItem[];
-  media: ExternalItem[];
-  truncated: boolean;
-  totalMedia: number;
 };
 
 type FolderContents = {
@@ -442,11 +460,6 @@ function isVideoFile(name: string): boolean {
 }
 
 const ORGANIZE_PREFIX = "整理/";
-
-function organizeLabel(tag: string, dim: string): string | null {
-  const prefix = `${ORGANIZE_PREFIX}${dim}/`;
-  return tag.startsWith(prefix) ? tag.slice(prefix.length) : null;
-}
 
 const AI_TAG_PREFIX = "整理/AI标/";
 
@@ -1221,21 +1234,79 @@ function buildAiSubjects(list: Asset[], contents: FolderContents[]): AiSubjectGr
     );
 }
 
-function organizeGroups(list: Asset[], dim: string, bucket: string | null) {
-  const groups = new Map<string, Asset[]>();
-  for (const asset of list) {
-    const label = asset.tags
-      .map((tag) => organizeLabel(tag, dim))
-      .find((value): value is string => Boolean(value));
-    if (!label) continue;
-    if (bucket && label !== bucket) continue;
-    const items = groups.get(label) ?? [];
-    items.push(asset);
-    groups.set(label, items);
+type PathRuleTags = { path: string; tags: string[] };
+
+type OrganizeCard = {
+  key: string;
+  asset?: Asset;
+  link?: ExternalItem;
+};
+
+function ruleLabels(tags: string[], dim: string): string[] {
+  const prefix = `${ORGANIZE_PREFIX}${dim}/`;
+  const labels: string[] = [];
+  for (const tag of tags) {
+    if (!tag.startsWith(prefix)) continue;
+    const label = tag.slice(prefix.length);
+    if (!label || label.includes("/") || labels.includes(label)) continue;
+    labels.push(label);
   }
-  return [...groups.entries()]
-    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], "zh"))
-    .map(([label, items]) => ({ label, items }));
+  return labels;
+}
+
+function organizeHits(
+  assets: Asset[],
+  links: ExternalItem[],
+  pathTags: Record<string, string[]>,
+  libraryRoot: string,
+  dim: string,
+): { key: string; labels: string[]; card: OrganizeCard }[] {
+  const taken = new Set(
+    assets.map((asset) => (libraryRoot ? assetFile(libraryRoot, asset.storedPath) : asset.storedPath)),
+  );
+  const hits: { key: string; labels: string[]; card: OrganizeCard }[] = [];
+  for (const asset of assets) {
+    const labels = ruleLabels(asset.tags, dim);
+    if (labels.length === 0) continue;
+    hits.push({ key: asset.id, labels, card: { key: asset.id, asset } });
+  }
+  for (const [path, tags] of Object.entries(pathTags)) {
+    if (taken.has(path)) continue;
+    const labels = ruleLabels(tags, dim);
+    if (labels.length === 0) continue;
+    const link =
+      links.find((item) => item.path === path) ?? {
+        path,
+        name: fileBase(path),
+        kind: "image" as const,
+      };
+    hits.push({ key: `path:${path}`, labels, card: { key: `path:${path}`, link } });
+  }
+  return hits;
+}
+
+function organizeBoards(
+  hits: { key: string; labels: string[]; card: OrganizeCard }[],
+  bucket: string | null,
+) {
+  const groups = new Map<string, OrganizeCard[]>();
+  const seen = new Set<string>();
+  for (const hit of hits) {
+    const labels = bucket ? hit.labels.filter((label) => label === bucket) : hit.labels;
+    if (labels.length === 0) continue;
+    seen.add(hit.key);
+    for (const label of labels) {
+      const items = groups.get(label) ?? [];
+      items.push(hit.card);
+      groups.set(label, items);
+    }
+  }
+  return {
+    total: seen.size,
+    boards: [...groups.entries()]
+      .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], "zh"))
+      .map(([label, cards]) => ({ label, cards })),
+  };
 }
 
 function contentTagText(tags: string[]): string {
@@ -1338,7 +1409,6 @@ const SIDEBAR_WIDTH_DEFAULT = 220;
 const GRID_SCALE_KEY = "inspirex.gridScale";
 const GRID_SCALE_MIN = 50;
 const GRID_SCALE_MAX = 200;
-const GRID_CELL_BASE = 148;
 
 function clampGridScale(n: number): number {
   if (!Number.isFinite(n)) return 100;
@@ -1374,12 +1444,6 @@ function loadGridScale(): number {
   }
 }
 
-function thumbSideForScale(scale: number): number {
-  const cell = Math.round((GRID_CELL_BASE * scale) / 100);
-  return Math.min(720, Math.max(240, cell * 2));
-}
-
-const GridScaleContext = createContext(100);
 const FINDER_CUSTOM_KEY = "inspirex.finderCustomTags";
 const FINDER_HIDDEN_KEY = "inspirex.finderHiddenTags";
 const PINNED_FOLDERS_KEY = "inspirex.pinnedFolders";
@@ -1474,6 +1538,21 @@ function saveFinderHidden(names: Set<string>) {
   localStorage.setItem(FINDER_HIDDEN_KEY, JSON.stringify([...names]));
 }
 
+const LIBRARY_HIDDEN_KEY = "inspirex.libraryHidden";
+
+function loadLibraryHidden(): HiddenLibrary {
+  try {
+    const raw = localStorage.getItem(LIBRARY_HIDDEN_KEY);
+    return parseHidden(raw ? JSON.parse(raw) : null);
+  } catch {
+    return { assets: [], paths: [] };
+  }
+}
+
+function saveLibraryHidden(hidden: HiddenLibrary) {
+  localStorage.setItem(LIBRARY_HIDDEN_KEY, JSON.stringify(hidden));
+}
+
 function loadPinnedFolders(): PinnedFolder[] {
   try {
     const raw = localStorage.getItem(PINNED_FOLDERS_KEY);
@@ -1514,8 +1593,6 @@ function indexKindForPath(path: string): "local" | "volumes" {
 function absInLibrary(libraryRoot: string, rel: string): string {
   return `${libraryRoot.replace(/\/$/, "")}/${rel}`;
 }
-
-const DIRECT_MAX_BYTES = 512 * 1024;
 
 function assetFile(libraryRoot: string, rel: string): string {
   return rel.startsWith("/") ? rel : absInLibrary(libraryRoot, rel);
@@ -1581,126 +1658,6 @@ function linkedSourceLabel(
   return "链接";
 }
 
-const COLLECT_SOURCE_ORDER = ["xiaohongshu", "pinterest", "youtube", "bilibili"];
-
-function collectUrlHost(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, "").toLowerCase();
-  } catch {
-    return "";
-  }
-}
-
-/** 收藏侧栏按链接来源归类。已知站点用固定名称，其余用来源域名。 */
-function collectSourceOf(url: string): { key: string; label: string } {
-  const host = collectUrlHost(url);
-  const known: { key: string; label: string; hit: boolean }[] = [
-    {
-      key: "xiaohongshu",
-      label: "小红书",
-      hit:
-        host === "xhslink.com" ||
-        host.endsWith(".xhslink.com") ||
-        host === "xiaohongshu.com" ||
-        host.endsWith(".xiaohongshu.com") ||
-        host.endsWith(".xhscdn.com"),
-    },
-    {
-      key: "pinterest",
-      label: "Pinterest",
-      hit: host === "pinterest.com" || host.endsWith(".pinterest.com") || host === "pin.it",
-    },
-    {
-      key: "youtube",
-      label: "YouTube",
-      hit:
-        host === "youtube.com" ||
-        host.endsWith(".youtube.com") ||
-        host === "youtu.be" ||
-        host === "youtube-nocookie.com",
-    },
-    {
-      key: "bilibili",
-      label: "B站",
-      hit: host === "bilibili.com" || host.endsWith(".bilibili.com") || host === "b23.tv",
-    },
-  ];
-  const found = known.find((s) => s.hit);
-  if (found) return { key: found.key, label: found.label };
-  return { key: host || "other", label: host || "其他" };
-}
-
-function collectCardCopy(asset: Asset): { title: string; tags: string[]; duration?: string } {
-  const tags: string[] = [];
-  let title = "";
-  let duration: string | undefined;
-  for (const raw of (asset.notes || "").split("\n")) {
-    const line = raw.trim();
-    if (!line || line === "收藏" || /^https?:\/\//i.test(line)) continue;
-    const dur = line.match(/^时长\s*(\d+)s$/);
-    if (dur) {
-      duration = `${dur[1]}s`;
-      continue;
-    }
-    if (line.startsWith("#")) {
-      for (const m of line.matchAll(/#([^\s#]+)/g)) {
-        if (!tags.includes(m[1])) tags.push(m[1]);
-      }
-      continue;
-    }
-    if (!title) title = line;
-  }
-  for (const tag of asset.tags || []) {
-    if (tag && !tags.includes(tag)) tags.push(tag);
-  }
-  if (!title) title = asset.filename.replace(/\.[a-z0-9]+$/i, "");
-  return { title, tags: tags.slice(0, 3), duration };
-}
-
-function collectIsVideo(asset: Asset): boolean {
-  return /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(asset.filename);
-}
-
-function collectSourceGroups(rows: CollectArchive[]): { key: string; label: string; count: number }[] {
-  const map = new Map<string, { key: string; label: string; count: number }>();
-  for (const row of rows) {
-    const src = collectSourceOf(row.url);
-    const cur = map.get(src.key);
-    if (cur) cur.count += 1;
-    else map.set(src.key, { key: src.key, label: src.label, count: 1 });
-  }
-  const rank = (key: string) => {
-    const i = COLLECT_SOURCE_ORDER.indexOf(key);
-    return i === -1 ? COLLECT_SOURCE_ORDER.length : i;
-  };
-  return [...map.values()].sort(
-    (a, b) => rank(a.key) - rank(b.key) || a.label.localeCompare(b.label, "zh"),
-  );
-}
-
-function sourceKindLabel(kind?: string | null): string {
-  switch (kind) {
-    case "web":
-      return "订阅";
-    case "plugin":
-      return "订阅";
-    case "plugin_watch":
-      return "盯梢";
-    case "rss":
-      return "RSS";
-    case "html_page":
-      return "网页";
-    case "url_list":
-      return "URL 列表";
-    case "ai":
-      return "AI创作";
-    case "collect":
-      return "收藏";
-    default:
-      return kind || "本地";
-  }
-}
-
 /** 入库来源分架：订阅轮询与链接收藏不要出现在同一堆里。 */
 function libraryAssetShelves(list: Asset[]): { key: string; title: string; items: Asset[] }[] {
   const order: { key: ReturnType<typeof inboundShelf>; title: string }[] = [
@@ -1732,33 +1689,6 @@ function inboundShelf(kind?: string | null): "subscribe" | "collect" | "ai" | "o
       return "ai";
     default:
       return "other";
-  }
-}
-
-function isPinterestUrl(url: string): boolean {
-  const raw = url.trim();
-  if (!raw) return false;
-  try {
-    const host = new URL(raw).hostname.replace(/^www\./i, "").toLowerCase();
-    return host === "pinterest.com" || host.endsWith(".pinterest.com") || host === "pin.it";
-  } catch {
-    const l = raw.toLowerCase();
-    return l.includes("pinterest.com") || l.includes("pin.it");
-  }
-}
-
-function jobStatusLabel(status: string): string {
-  switch (status) {
-    case "running":
-      return "生成中";
-    case "generated":
-      return "已生成";
-    case "done":
-      return "已入库";
-    case "error":
-      return "失败";
-    default:
-      return status;
   }
 }
 
@@ -1805,265 +1735,6 @@ function MediaSearch({
       <button type="button" onClick={onSubmit} disabled={busy}>
         {submitLabel}
       </button>
-    </div>
-  );
-}
-
-const aspectCache = new Map<string, string>();
-
-function ratioFromSize(w?: number | null, h?: number | null): string | undefined {
-  if (!w || !h || w <= 0 || h <= 0) return undefined;
-  return `${w} / ${h}`;
-}
-
-function RatioThumb({
-  src,
-  alt,
-  cacheKey,
-  width,
-  height,
-  background,
-  eager = false,
-}: {
-  src?: string | null;
-  alt: string;
-  cacheKey: string;
-  width?: number | null;
-  height?: number | null;
-  background?: string;
-  eager?: boolean;
-}) {
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const known = ratioFromSize(width, height);
-  const [visible, setVisible] = useState(eager);
-  const [ratio, setRatio] = useState(
-    () => known ?? aspectCache.get(cacheKey) ?? "3 / 4",
-  );
-  const [ready, setReady] = useState(() => Boolean(known || aspectCache.get(cacheKey)));
-
-  useEffect(() => {
-    if (eager) {
-      setVisible(true);
-      return;
-    }
-    setVisible(false);
-  }, [cacheKey, eager]);
-
-  useEffect(() => {
-    if (eager || visible) return;
-    const el = rootRef.current;
-    if (!el) return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisible(true);
-          io.disconnect();
-        }
-      },
-      { root: null, rootMargin: "240px", threshold: 0.01 },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [cacheKey, eager, visible]);
-
-  useEffect(() => {
-    if (!known) return;
-    aspectCache.set(cacheKey, known);
-    setRatio(known);
-    setReady(true);
-  }, [cacheKey, known]);
-
-  return (
-    <div
-      ref={rootRef}
-      className={`thumb${ready ? " thumb-ready" : ""}`}
-      style={{
-        background: background || "var(--surface-2)",
-        aspectRatio: ready ? ratio : undefined,
-      }}
-    >
-      {src && visible ? (
-        <img
-          src={src}
-          alt={alt}
-          loading="lazy"
-          decoding="async"
-          onLoad={(e) => {
-            const r = ratioFromSize(
-              e.currentTarget.naturalWidth,
-              e.currentTarget.naturalHeight,
-            );
-            if (r) {
-              aspectCache.set(cacheKey, r);
-              setRatio(r);
-            }
-            setReady(true);
-          }}
-        />
-      ) : null}
-    </div>
-  );
-}
-
-function ExternalThumb({
-  item,
-  large = false,
-}: {
-  item: ExternalItem;
-  large?: boolean;
-}) {
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const [visible, setVisible] = useState(large);
-  const [useOrig, setUseOrig] = useState(false);
-  const [origReady, setOrigReady] = useState(false);
-  const [err, setErr] = useState(false);
-  const [ratio, setRatio] = useState(
-    () =>
-      aspectCache.get(item.path) ??
-      (item.kind === "video" ? "16 / 9" : "3 / 4"),
-  );
-  const [ready, setReady] = useState(
-    () => aspectCache.has(item.path) || item.kind === "video",
-  );
-
-  const rememberRatio = useCallback((w: number, h: number) => {
-    const r = ratioFromSize(w, h);
-    if (r) {
-      aspectCache.set(item.path, r);
-      setRatio(r);
-    }
-    setReady(true);
-  }, [item.path]);
-
-  useEffect(() => {
-    const cached = aspectCache.get(item.path);
-    setRatio(cached ?? (item.kind === "video" ? "16 / 9" : "3 / 4"));
-    setReady(Boolean(cached) || item.kind === "video");
-    setUseOrig(false);
-    setOrigReady(false);
-    setErr(false);
-    if (!large) setVisible(false);
-  }, [item.path, item.kind, large]);
-
-  useEffect(() => {
-    if (large || visible) return;
-    const el = rootRef.current;
-    if (!el) return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisible(true);
-          io.disconnect();
-        }
-      },
-      { root: null, rootMargin: "240px", threshold: 0.01 },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [item.path, large, visible]);
-
-  const gridScale = useContext(GridScaleContext);
-  const smallEnough =
-    item.kind === "image" &&
-    item.fileSize != null &&
-    item.fileSize > 0 &&
-    item.fileSize <= DIRECT_MAX_BYTES;
-  const thumb = visible ? thumbSrc(item.path, large ? 960 : thumbSideForScale(gridScale)) : null;
-  const original = convertFileSrc(item.path);
-  const gridSrc = useOrig && smallEnough ? original : thumb;
-
-  let body: ReactNode;
-  if (err) {
-    body = (
-      <div className="thumb-fallback">
-        {item.kind === "video" ? "视频" : "无法预览"}
-      </div>
-    );
-  } else if (!visible || !thumb) {
-    body = <div className="thumb-fallback" />;
-  } else if (item.kind === "video" && large) {
-    body = (
-      <div className="thumb-inner">
-        <video
-          src={original}
-          poster={thumb}
-          muted
-          controls
-          preload="metadata"
-          className="video-thumb"
-          onLoadedMetadata={(e) =>
-            rememberRatio(e.currentTarget.videoWidth, e.currentTarget.videoHeight)
-          }
-          onError={() => setErr(true)}
-        />
-      </div>
-    );
-  } else if (large) {
-    // 详情：先显示已缓存小图，再换原图
-    body = (
-      <div className="thumb-inner detail-progressive">
-        {!origReady ? (
-          <img
-            src={thumb}
-            alt=""
-            decoding="async"
-            className="detail-thumb-placeholder"
-            onLoad={(e) =>
-              rememberRatio(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)
-            }
-          />
-        ) : null}
-        <img
-          src={original}
-          alt={item.name}
-          decoding="async"
-          className={origReady ? "detail-orig-ready" : "detail-orig-loading"}
-          onLoad={(e) => {
-            rememberRatio(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight);
-            setOrigReady(true);
-          }}
-          onError={() => setErr(true)}
-        />
-      </div>
-    );
-  } else {
-    body = (
-      <div className="thumb-inner">
-        <img
-          src={gridSrc!}
-          alt={item.name}
-          loading="lazy"
-          decoding="async"
-          onLoad={(e) =>
-            rememberRatio(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)
-          }
-          onError={() => {
-            if (smallEnough && !useOrig) {
-              setUseOrig(true);
-            } else {
-              setErr(true);
-            }
-          }}
-        />
-        {item.kind === "video" ? (
-          <span className="thumb-play" aria-hidden>
-            ▶
-          </span>
-        ) : null}
-      </div>
-    );
-  }
-
-  if (large) {
-    return <div ref={rootRef}>{body}</div>;
-  }
-  return (
-    <div
-      ref={rootRef}
-      className={`thumb${ready ? " thumb-ready" : ""}`}
-      style={ready ? { aspectRatio: ratio } : undefined}
-    >
-      {body}
     </div>
   );
 }
@@ -2299,6 +1970,7 @@ export default function App() {
   const [categorizedIds, setCategorizedIds] = useState<Set<string>>(() => new Set());
   const [categorizedPaths, setCategorizedPaths] = useState<Set<string>>(() => new Set());
   const [organizeLinked, setOrganizeLinked] = useState<ExternalItem[]>([]);
+  const [pathRuleTags, setPathRuleTags] = useState<Record<string, string[]>>({});
   const [aiSubjects, setAiSubjects] = useState<AiSubjectGroup[]>([]);
   const [folderLayout, setFolderLayout] = useState<Record<string, FolderLayoutEntry>>(readFolderLayout);
   const [folderLayoutOpen, setFolderLayoutOpen] = useState(false);
@@ -2309,11 +1981,6 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [useClip, setUseClip] = useState(true);
   const [status, setStatus] = useState("");
-  const [lastLibraryHref, setLastLibraryHref] = useState(() =>
-    appModule(boot.mode) === "library"
-      ? `${window.location.pathname}${window.location.search}` || PATHS.library
-      : PATHS.library,
-  );
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState<Asset | null>(null);
   const [tagDraft, setTagDraft] = useState("");
@@ -2331,7 +1998,6 @@ export default function App() {
   const [collectUrl, setCollectUrl] = useState("");
   const [collects, setCollects] = useState<CollectArchive[]>([]);
   const [collectSource, setCollectSource] = useState<string | null>(null);
-  const pinterestWatch = isPinterestUrl(sourceUrl);
 
   const [genJobs, setGenJobs] = useState<GenJob[]>([]);
   const [genPrompt, setGenPrompt] = useState("");
@@ -2372,6 +2038,7 @@ export default function App() {
   const [pickedTagDraft, setPickedTagDraft] = useState("");
   const [customFinderTags, setCustomFinderTags] = useState<FinderTag[]>(() => loadFinderCustom());
   const [hiddenFinderTags, setHiddenFinderTags] = useState<Set<string>>(() => loadFinderHidden());
+  const [libraryHidden, setLibraryHidden] = useState<HiddenLibrary>(() => loadLibraryHidden());
   const [pinnedFolders, setPinnedFolders] = useState<PinnedFolder[]>(() => loadPinnedFolders());
   const [pathAsk, setPathAsk] = useState<null | "files" | "hub-files" | "prompt-image">(null);
   const [pathDraft, setPathDraft] = useState("");
@@ -2445,6 +2112,157 @@ export default function App() {
   photosPlaceRef.current = photosPlace;
   const libDragRef = useRef<{ asset: Asset; x: number; y: number } | null>(null);
   const libDragStarted = useRef(false);
+  const marqueeGuard = useRef(false);
+  const [marqueeBox, setMarqueeBox] = useState<ClientBox | null>(null);
+  const libSelectedRef = useRef(libSelected);
+  const browseSelectedRef = useRef(browseSelected);
+  libSelectedRef.current = libSelected;
+  browseSelectedRef.current = browseSelected;
+
+  useEffect(() => {
+    let pending: {
+      pointerId: number;
+      x: number;
+      y: number;
+      onCard: boolean;
+      additive: boolean;
+      baseAssets: string[];
+      basePaths: string[];
+      moved: number;
+    } | null = null;
+    let active = false;
+    let armedAt = 0;
+
+    const picksInMain = (): PickRect[] => {
+      const main = document.querySelector(".main");
+      if (!main) return [];
+      const items: PickRect[] = [];
+      main.querySelectorAll<HTMLElement>("[data-pick-kind][data-pick-id]").forEach((node) => {
+        const kind = node.dataset.pickKind;
+        const id = node.dataset.pickId;
+        if ((kind !== "asset" && kind !== "path") || !id) return;
+        const rect = node.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        items.push({
+          kind,
+          id,
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+        });
+      });
+      return items;
+    };
+
+    const publish = (x: number, y: number) => {
+      if (!pending) return;
+      const moved = Math.hypot(x - pending.x, y - pending.y);
+      pending.moved = moved;
+      const box = clientBox(pending.x, pending.y, x, y);
+      setMarqueeBox(box.w > 0 || box.h > 0 ? box : null);
+      const hit = coveredPicks(box, picksInMain());
+      const next = selectionAfterMarquee({
+        baseAssets: pending.baseAssets,
+        basePaths: pending.basePaths,
+        hitAssets: hit.assets,
+        hitPaths: hit.paths,
+        additive: pending.additive,
+        movedPx: moved,
+      });
+      setLibSelected(new Set(next.assets));
+      setBrowseSelected(new Set(next.paths));
+    };
+
+    const arm = (event: PointerEvent) => {
+      if (!pending || active) return;
+      active = true;
+      armedAt = performance.now();
+      marqueeGuard.current = true;
+      libDragRef.current = null;
+      libDragStarted.current = false;
+      document.documentElement.classList.add("is-marquee");
+      publish(event.clientX, event.clientY);
+    };
+
+    const finish = () => {
+      const wasActive = active;
+      pending = null;
+      active = false;
+      setMarqueeBox(null);
+      document.documentElement.classList.remove("is-marquee");
+      if (!wasActive) return;
+      const swallow = (ev: globalThis.MouseEvent) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        window.removeEventListener("click", swallow, true);
+      };
+      window.addEventListener("click", swallow, true);
+      window.setTimeout(() => {
+        marqueeGuard.current = false;
+      }, 0);
+    };
+
+    const onDown = (event: PointerEvent) => {
+      if (event.button !== 0 || pending) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (!target.closest(".main")) return;
+      if (
+        target.closest(
+          "input, textarea, select, a, label, .toolbar, .selection-bar, .zoom-dock, .card-check, .card-remove, .folder-card, .empty, .form-card, .prompt-tile, .sidebar",
+        )
+      ) {
+        return;
+      }
+      if (!target.closest(".grid, .organize-board")) return;
+      pending = {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        onCard: Boolean(target.closest("[data-pick-kind]")),
+        additive: event.shiftKey || event.metaKey || event.ctrlKey,
+        baseAssets: [...libSelectedRef.current],
+        basePaths: [...browseSelectedRef.current],
+        moved: 0,
+      };
+      armedAt = performance.now();
+    };
+
+    const onMove = (event: PointerEvent) => {
+      if (!pending || event.pointerId !== pending.pointerId) return;
+      const moved = Math.hypot(event.clientX - pending.x, event.clientY - pending.y);
+      const decision = marqueeShouldArm({
+        onCard: pending.onCard,
+        heldMs: performance.now() - armedAt,
+        movedPx: moved,
+      });
+      if (!active && decision === "cancel") {
+        pending = null;
+        return;
+      }
+      if (!active && decision !== "arm") return;
+      if (!active) arm(event);
+      else publish(event.clientX, event.clientY);
+    };
+
+    const onUp = (event: PointerEvent) => {
+      if (!pending || event.pointerId !== pending.pointerId) return;
+      finish();
+    };
+
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onUp, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onUp, true);
+      document.documentElement.classList.remove("is-marquee");
+    };
+  }, []);
 
   const libraryRoot = info?.libraryPath ?? "";
   const browseRoot = browseRootOf(browseKind, volumesRoot, localRoot, hubRoot);
@@ -2522,9 +2340,6 @@ export default function App() {
   }, [routeHref]);
 
   useEffect(() => {
-    if (appModule(mode) === "library") {
-      setLastLibraryHref(routeHref);
-    }
     if (
       mode === "library" ||
       mode === "browse" ||
@@ -2664,6 +2479,10 @@ export default function App() {
   const visibleBrowseFolders = useMemo(
     () => (listing?.folders ?? []).filter((f) => !sidebarHidden.has(f.path)),
     [listing, sidebarHidden],
+  );
+  const visibleBrowseMedia = useMemo(
+    () => omitHiddenPaths(listing?.media ?? [], libraryHidden),
+    [listing, libraryHidden],
   );
 
   const volumeRoot = useMemo(
@@ -3482,6 +3301,7 @@ export default function App() {
   }, [picked]);
 
   const [organizeAction, setOrganizeAction] = useState<"" | "rules" | "ai">("");
+  const [batchTagOpen, setBatchTagOpen] = useState(false);
   const [aiTag, setAiTag] = useState<AiTagSession | null>(null);
   const aiTagStopRef = useRef(false);
 
@@ -3525,6 +3345,13 @@ export default function App() {
     setCategorizedIds(new Set(memberIds));
     setCategorizedPaths(new Set(pathIds));
     setOrganizeLinked(linkedMedia);
+    try {
+      const marks = await invoke<PathRuleTags[]>("list_rule_path_tags");
+      setPathRuleTags(Object.fromEntries(marks.map((row) => [row.path, row.tags])));
+    } catch (e) {
+      console.warn("[inspirex]", { event: "rule_path_tags_fail", err: String(e) });
+      setPathRuleTags({});
+    }
     setFolders(folds);
     const roots = folds.filter((folder) => !folder.parentId);
     try {
@@ -3545,9 +3372,21 @@ export default function App() {
   const refreshOrganize = useCallback(async () => {
     setBusy(true);
     setOrganizeAction("rules");
-    setStatus("正在按规则归类…");
+    const root = info?.libraryPath ?? "";
+    const stored = new Set(
+      assets
+        .filter((asset) => !isVideoFile(asset.filename))
+        .map((asset) => (root ? assetFile(root, asset.storedPath) : asset.storedPath)),
+    );
+    const paths = organizeLinked
+      .filter(
+        (item) =>
+          item.kind === "image" && !categorizedPaths.has(item.path) && !stored.has(item.path),
+      )
+      .map((item) => item.path);
+    setStatus(paths.length > 0 ? `正在按规则归类，链接图 ${paths.length} 张…` : "正在按规则归类…");
     try {
-      const result = await invoke<OrganizeResult>("organize_library");
+      const result = await invoke<OrganizeResult>("organize_library", { paths });
       await applyOrganizeList();
       console.info("[inspirex]", {
         event: "organize_done",
@@ -3562,7 +3401,76 @@ export default function App() {
       setOrganizeAction("");
       setBusy(false);
     }
-  }, []);
+  }, [assets, categorizedPaths, info?.libraryPath, organizeLinked]);
+
+  const openBatchTag = () => {
+    const n = libSelected.size + browseSelected.size;
+    if (n === 0) {
+      setStatus("请先勾选图片或视频，再批量贴标签");
+      return;
+    }
+    setBatchTagOpen(true);
+  };
+
+  const applyBatchTags = useCallback(
+    async (names: string[]) => {
+      const adding = names.map((name) => name.trim()).filter(Boolean);
+      const assetIds = [...libSelected];
+      const paths = [...browseSelected];
+      if (adding.length === 0 || assetIds.length + paths.length === 0) {
+        setStatus(
+          assetIds.length + paths.length === 0
+            ? "请先勾选图片或视频，再批量贴标签"
+            : "请选择要贴上的标签",
+        );
+        return;
+      }
+      const byName = new Map(visibleFinderTags.map((tag) => [tag.name, tag]));
+      setBusy(true);
+      setStatus("正在批量贴标签…");
+      try {
+        let assetN = 0;
+        for (const id of assetIds) {
+          const asset = assets.find((item) => item.id === id);
+          if (!asset) continue;
+          const next = mergeTagNames(asset.tags, adding);
+          const changed = next.length !== asset.tags.length || next.some((name, i) => name !== asset.tags[i]);
+          if (changed) {
+            await invoke("set_asset_tags", { assetId: id, tags: next });
+          }
+          assetN += 1;
+        }
+        if (paths.length > 0) {
+          for (const name of adding) {
+            await invoke<number>("apply_finder_tag", {
+              paths,
+              tag: name,
+              color: byName.get(name)?.color,
+              remove: false,
+            });
+          }
+        }
+        setSelected((cur) => {
+          if (!cur || !assetIds.includes(cur.id)) return cur;
+          return { ...cur, tags: mergeTagNames(cur.tags, adding) };
+        });
+        console.info("[inspirex]", {
+          event: "batch_tag",
+          assets: assetN,
+          paths: paths.length,
+          tags: adding,
+        });
+        setStatus(`已给 ${assetN + paths.length} 个文件贴上 ${adding.join("、")}`);
+        setBatchTagOpen(false);
+        await applyOrganizeList();
+      } catch (e) {
+        setStatus(`批量标签失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [assets, browseSelected, libSelected, visibleFinderTags],
+  );
 
   const aiTagTargets = useCallback(() => {
     const root = info?.libraryPath ?? "";
@@ -3629,6 +3537,37 @@ export default function App() {
     organizeLinked,
     selected,
   ]);
+
+  const toggleLibraryConceal = () => {
+    const targets = concealTargets(
+      [...libSelected],
+      [...browseSelected],
+      selected?.id ?? null,
+      picked?.path ?? null,
+    );
+    if (!targets) {
+      setStatus("请先勾选要隐藏的图片");
+      return;
+    }
+    const action = concealAction(libraryHidden, targets.assetIds, targets.paths);
+    const next =
+      action === "show"
+        ? showItems(libraryHidden, targets.assetIds, targets.paths)
+        : hideItems(libraryHidden, targets.assetIds, targets.paths);
+    saveLibraryHidden(next);
+    setLibraryHidden(next);
+    const count = targets.assetIds.length + targets.paths.length;
+    console.info("[inspirex]", {
+      event: action === "show" ? "library_unhide" : "library_hide",
+      assets: targets.assetIds.length,
+      paths: targets.paths.length,
+    });
+    setStatus(
+      action === "show"
+        ? `已在素材库恢复 ${count} 项`
+        : `已从素材库隐藏 ${count} 项（整理里仍可见）`,
+    );
+  };
 
   const openAiTag = useCallback(() => {
     if (aiTag?.phase === "run") return;
@@ -4480,10 +4419,12 @@ export default function App() {
         setLibraryMediaTotal(0);
       }
       setAssets(shown);
+      const counted =
+        appModule(mode) === "library" ? omitHiddenAssets(shown, libraryHidden).length : shown.length;
       setStatus(
         query
-          ? `搜索「${query}」· ${useClip ? "CLIP" : "FTS"} · ${shown.length} 条`
-          : `全部 · ${shown.length} 条`,
+          ? `搜索「${query}」· ${useClip ? "CLIP" : "FTS"} · ${counted} 条`
+          : `全部 · ${counted} 条`,
       );
     } catch (e) {
       setStatus(`搜索失败: ${e}`);
@@ -4504,7 +4445,7 @@ export default function App() {
         query: { colorHex: hex, useClip: false, limit: 200 },
       });
       setAssets(list);
-      setStatus(`颜色相近「${hex}」· ${list.length} 条`);
+      setStatus(`颜色相近「${hex}」· ${omitHiddenAssets(list, libraryHidden).length} 条`);
     } catch (e) {
       setStatus(`颜色搜索失败: ${e}`);
     } finally {
@@ -4676,13 +4617,58 @@ export default function App() {
       .split(/[,，]/)
       .map((t) => t.trim())
       .filter(Boolean);
-    await invoke("set_asset_tags", { assetId: selected.id, tags: nextTags });
-    setSelected({ ...selected, tags: nextTags });
-    if (inCreated) await refreshCreatedResults();
-    else if (inSubscribed) await refreshSubscribeResults(sourceFilterId);
-    else if (inCollected) await refreshCollectedShelf();
-    else await refreshLibrary();
-    setStatus(`已更新标签: ${nextTags.join(", ") || "(空)"}`);
+    const fresh = catalogTagsToCreate(
+      tags.map((t) => t.name),
+      nextTags,
+    );
+    const created: string[] = [];
+    try {
+      if (fresh.length > 0) {
+        const used = new Set(tags.map((t) => t.color).filter(Boolean));
+        const added: FinderTag[] = [];
+        for (const name of fresh) {
+          const pal = FINDER_PALETTE.find((p) => !used.has(p.hex)) ?? FINDER_PALETTE[6];
+          used.add(pal.hex);
+          try {
+            await invoke("create_tag", { name, color: pal.hex });
+            added.push({ name, color: pal.color, hex: pal.hex });
+            created.push(name);
+          } catch (error) {
+            console.warn("[inspirex]", { event: "tag_create_fail", name, err: String(error) });
+          }
+        }
+        if (added.length > 0) {
+          setCustomFinderTags((prev) => {
+            const list = [...prev];
+            for (const tag of added) {
+              if (!list.some((item) => item.name === tag.name)) list.push(tag);
+            }
+            saveFinderCustom(list);
+            return list;
+          });
+        }
+      }
+      await invoke("set_asset_tags", { assetId: selected.id, tags: nextTags });
+      setSelected({ ...selected, tags: nextTags });
+      setTagDraft(nextTags.join(", "));
+      if (fresh.length > 0) {
+        setTags(await invoke<Tag[]>("list_tags"));
+      }
+      if (inCreated) await refreshCreatedResults();
+      else if (inSubscribed) await refreshSubscribeResults(sourceFilterId);
+      else if (inCollected) await refreshCollectedShelf();
+      else await refreshLibrary();
+      const createdNote = fresh.length ? `，并新建「${fresh.join("、")}」` : "";
+      console.info("[inspirex]", {
+        event: "asset_tags_save",
+        asset_id: selected.id,
+        tags: nextTags,
+        created,
+      });
+      setStatus(`已更新标签: ${nextTags.join(", ") || "(空)"}${createdNote}`);
+    } catch (error) {
+      setStatus(`保存标签失败: ${error}`);
+    }
   };
 
   const onSaveMeta = async () => {
@@ -4884,6 +4870,13 @@ export default function App() {
     await invoke("set_source_enabled", { sourceId: src.id, enabled: !src.enabled });
     await refreshSources();
   };
+  const selectSubscribeSource = (id: string | null) => {
+    setSourceFormOpen(false);
+    setSourceFilterId(id);
+    setSelected(null);
+    setPicked(null);
+  };
+  const subscribeSourceById = (id: string) => sources.find((source) => source.id === id);
 
   const onGenerate = async () => {
     const prompt = genPrompt.trim();
@@ -5271,10 +5264,10 @@ export default function App() {
   };
 
   const selectBrowseRange = (toPath: string) => {
-    const paths =
-      mode === "library"
-        ? libraryMedia.map((m) => m.path)
-        : listing?.media.map((m) => m.path) ?? [];
+    const paths = omitHiddenPaths(
+      mode === "library" ? libraryMedia : (listing?.media ?? []),
+      libraryHidden,
+    ).map((item) => item.path);
     const anchor = browseAnchorRef.current ?? toPath;
     const i1 = paths.indexOf(anchor);
     const i2 = paths.indexOf(toPath);
@@ -5337,7 +5330,7 @@ export default function App() {
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a" && mode === "browse") {
         e.preventDefault();
-        const all = listing?.media.map((m) => m.path) ?? [];
+        const all = omitHiddenPaths(listing?.media ?? [], libraryHidden).map((m) => m.path);
         setBrowseSelected(new Set(all));
         setStatus(`已全选 ${all.length} 项`);
         return;
@@ -5359,6 +5352,7 @@ export default function App() {
     browseSelected.size,
     libSelected.size,
     listing,
+    libraryHidden,
     selected,
     picked,
     pickedGen,
@@ -5372,6 +5366,7 @@ export default function App() {
   };
 
   const onLibCardPointerMove = (e: ReactPointerEvent) => {
+    if (marqueeGuard.current) return;
     const s = libDragRef.current;
     if (!s || libDragStarted.current) return;
     const dx = e.clientX - s.x;
@@ -5383,6 +5378,11 @@ export default function App() {
   };
 
   const onLibCardPointerUp = (asset: Asset) => {
+    if (marqueeGuard.current) {
+      libDragRef.current = null;
+      libDragStarted.current = false;
+      return;
+    }
     if (libDragRef.current && !libDragStarted.current) {
       openAssetDetail(asset);
     }
@@ -5393,6 +5393,14 @@ export default function App() {
   const onLibCardPointerCancel = () => {
     libDragRef.current = null;
     libDragStarted.current = false;
+  };
+  const onCollectCardPointerDown = (id: string, e: ReactPointerEvent<HTMLButtonElement>) => {
+    const asset = collectAssets.find((item) => item.id === id);
+    if (asset) onLibCardPointerDown(asset, e);
+  };
+  const onCollectCardPointerUp = (id: string) => {
+    const asset = collectAssets.find((item) => item.id === id);
+    if (asset) onLibCardPointerUp(asset);
   };
 
   const crumb = useMemo(() => {
@@ -5434,7 +5442,9 @@ export default function App() {
   const headerMeta = useMemo(() => {
     if (viewFolderId) {
       const f = folders.find((x) => x.id === viewFolderId);
-      const n = folderAssets.length + folderMedia.length;
+      const n =
+        omitHiddenAssets(folderAssets, libraryHidden).length +
+        omitHiddenPaths(folderMedia, libraryHidden).length;
       return `分类 · ${f?.name ?? ""} · ${n} 项（不复制原文件）`;
     }
     if (mode === "subscribe") {
@@ -5444,10 +5454,10 @@ export default function App() {
     }
     if (mode === "subscribed") {
       const src = sourceFilterId ? sources.find((s) => s.id === sourceFilterId) : null;
-      return `订阅源${src ? ` · ${src.name}` : ""} · 入库 ${assets.length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
+      return `订阅源${src ? ` · ${src.name}` : ""} · 入库 ${omitHiddenAssets(assets, libraryHidden).length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
     }
     if (mode === "collected") {
-      return `收藏 · 入库 ${assets.length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
+      return `收藏 · 入库 ${omitHiddenAssets(assets, libraryHidden).length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
     }
     if (mode === "cloud") {
       const n = (listing?.media.length ?? 0) + (listing?.folders.length ?? 0);
@@ -5495,13 +5505,17 @@ export default function App() {
         return `整理 · ${focus} · ${seen.size} 张（AI 打标，不移动原文件）`;
       }
       const focus = organizeBucket ? `${organizeDim} · ${organizeBucket}` : organizeDim;
-      return `整理 · ${focus} · 入库 ${assets.length}（来源 / 媒体类型，以及格式 / 画幅 / 形态 / 色系；不移动原文件）`;
+      const matched = organizeBoards(
+        organizeHits(assets, organizeLinked, pathRuleTags, libraryRoot, organizeDim),
+        organizeBucket,
+      ).total;
+      return `整理 · ${focus} · ${matched} 张（同一张可同时属于来源、媒体类型、格式、画幅、形态、色系；不移动原文件）`;
     }
     if (mode === "generate" && generateView === "created") {
       return `AI作品集 · 入库 ${assets.length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
     }
     if (mode === "created") {
-      return `AI创作 · 入库 ${assets.length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
+      return `AI创作 · 入库 ${omitHiddenAssets(assets, libraryHidden).length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
     }
     if (mode === "generate") {
       if (generateView === "prompt") {
@@ -5532,10 +5546,12 @@ export default function App() {
       : tagFilter
         ? ` · 标签 ${tagFilter}`
         : "";
-    const linkedHint = libraryMediaTotal
-      ? ` · 链接 ${libraryMediaTotal}`
-      : "";
-    return `${info.assetCount} 入库${linkedHint} · ${info.aiMockMode ? "AI Mock" : "本地 CLIP"} · ${info.clipModel ?? ""} · 采集 :${info.ingestPort ?? 18765}${filterHint}`;
+    const linkedTotal =
+      mode === "library" ? Math.max(0, libraryMediaTotal - libraryHidden.paths.length) : libraryMediaTotal;
+    const storedTotal =
+      mode === "library" ? Math.max(0, info.assetCount - libraryHidden.assets.length) : info.assetCount;
+    const linkedHint = libraryMediaTotal ? ` · 链接 ${linkedTotal}` : "";
+    return `${storedTotal} 入库${linkedHint} · ${info.aiMockMode ? "AI Mock" : "本地 CLIP"} · ${info.clipModel ?? ""} · 采集 :${info.ingestPort ?? 18765}${filterHint}`;
   }, [
     viewFolderId,
     folders,
@@ -5568,13 +5584,31 @@ export default function App() {
     categorizedIds,
     categorizedPaths,
     organizeLinked,
+    pathRuleTags,
     libraryRoot,
     cloudPath,
     listing?.media.length,
     listing?.folders.length,
+    libraryHidden,
   ]);
 
   const currentModule = appModule(mode);
+  const shownFolderAssets = omitHiddenAssets(folderAssets, libraryHidden);
+  const shownFolderMedia = omitHiddenPaths(folderMedia, libraryHidden);
+  const libraryShelfAssets =
+    currentModule === "library" ? omitHiddenAssets(assets, libraryHidden) : assets;
+  const libraryShelfMedia =
+    currentModule === "library" ? omitHiddenPaths(libraryMedia, libraryHidden) : libraryMedia;
+  const concealPick = concealTargets(
+    [...libSelected],
+    [...browseSelected],
+    selected?.id ?? null,
+    picked?.path ?? null,
+  );
+  const concealLabel =
+    concealPick && concealAction(libraryHidden, concealPick.assetIds, concealPick.paths) === "show"
+      ? "显示"
+      : "隐藏";
   const sidebarModule =
     currentModule === "settings"
       ? lastNavModule
@@ -5607,22 +5641,18 @@ export default function App() {
         return { dim, buckets, total: seen.size };
       }
       const counts = new Map<string, number>();
-      for (const asset of assets) {
-        const label = asset.tags
-          .map((tag) => organizeLabel(tag, dim))
-          .find((value): value is string => Boolean(value));
-        if (!label) continue;
-        counts.set(label, (counts.get(label) ?? 0) + 1);
+      const seen = new Set<string>();
+      for (const hit of organizeHits(assets, organizeLinked, pathRuleTags, libraryRoot, dim)) {
+        seen.add(hit.key);
+        for (const label of hit.labels) counts.set(label, (counts.get(label) ?? 0) + 1);
       }
       const buckets = [...counts.entries()].sort(
         (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh"),
       );
-      const total = buckets.reduce((sum, [, n]) => sum + n, 0);
-      return { dim, buckets, total };
+      return { dim, buckets, total: seen.size };
     });
-  }, [aiSubjects, assets]);
-  const libraryModuleHref =
-    currentModule === "library" ? routeHref : lastLibraryHref || PATHS.library;
+  }, [aiSubjects, assets, libraryRoot, organizeLinked, pathRuleTags]);
+  const libraryModuleHref = PATHS.library;
   const generateModuleHref = toHref({
     mode: "generate",
     browseKind,
@@ -5636,33 +5666,18 @@ export default function App() {
 
   const goLibraryModule = (e: MouseEvent<HTMLAnchorElement>) => {
     spaNav(e, () => {
-      if (currentModule === "library") return;
-      const parsed = parseAppHref(lastLibraryHref || PATHS.library);
-      const next =
-        appModule(parsed.mode) === "library"
-          ? parsed
-          : parseAppHref(PATHS.library);
-      const href = toHref(next);
-      console.info("[inspirex]", { event: "module_switch", module: "library", href });
-      setMode(next.mode);
-      setBrowseKind(next.browseKind);
-      setViewFolderId(next.viewFolderId);
-      setTagFilter(next.tagFilter);
-      setColorFilter(next.colorFilter);
+      console.info("[inspirex]", { event: "module_switch", module: "library", href: libraryModuleHref });
+      setShowLinkedFolders(false);
+      setMode("library");
+      setViewFolderId(null);
+      setFolderId(null);
+      setTagFilter(null);
+      setColorFilter(null);
+      setQuery("");
       setPicked(null);
       setSelected(null);
       setStatus("");
-      if (next.browsePath) {
-        setBrowsePath(next.browsePath);
-      } else if (next.mode === "browse") {
-        setBrowsePath(
-          defaultBrowsePath(next.browseKind, {
-            volumes: volumesRoot,
-            local: localRoot,
-            hub: hubRoot,
-          }),
-        );
-      }
+      setBrowsePath(null);
     });
   };
 
@@ -5811,15 +5826,249 @@ export default function App() {
   );
   const boardAssets = showingAiSubject ? subjectAssets : inboxAssets;
   const boardLinked = showingAiSubject ? subjectLinked : inboxLinked;
+  const ruleBoard =
+    organizeInbox || showingAiSubject
+      ? { total: 0, boards: [] as { label: string; cards: OrganizeCard[] }[] }
+      : organizeBoards(
+          organizeHits(assets, organizeLinked, pathRuleTags, libraryRoot, organizeDim),
+          organizeBucket,
+        );
   const organizeVisibleIds =
     organizeInbox || showingAiSubject
       ? [...boardAssets.map((a) => a.id), ...boardLinked.map((item) => `path:${item.path}`)]
-      : organizeGroups(assets, organizeDim, organizeBucket)
-          .flatMap((group) => group.items)
-          .map((a) => a.id);
+      : [...new Set(ruleBoard.boards.flatMap((group) => group.cards.map((card) => card.key)))];
+  const selectOrganizeBucket = (dim: OrganizeDim, bucket: string | null) => {
+    if (dim === "主体") {
+      const groups = bucket ? aiSubjects.filter((group) => group.label === bucket) : aiSubjects;
+      setLibSelected(new Set(groups.flatMap((group) => group.assetIds)));
+      setBrowseSelected(new Set(groups.flatMap((group) => group.paths)));
+      return;
+    }
+    const board = organizeBoards(
+      organizeHits(assets, organizeLinked, pathRuleTags, libraryRoot, dim),
+      bucket,
+    );
+    const assetIds = new Set<string>();
+    const paths = new Set<string>();
+    for (const group of board.boards) {
+      for (const card of group.cards) {
+        if (card.asset) assetIds.add(card.asset.id);
+        if (card.link) paths.add(card.link.path);
+      }
+    }
+    setLibSelected(assetIds);
+    setBrowseSelected(paths);
+  };
   const gridThumbSide = thumbSideForScale(gridScale);
+  const subscribeCards = assets.map((asset) => ({
+    id: asset.id,
+    filename: asset.filename,
+    thumbSrc: libraryRoot ? assetThumbSrc(libraryRoot, asset, gridThumbSide) : null,
+    width: asset.width,
+    height: asset.height,
+    background: asset.dominantColor || undefined,
+    badge: sourceKindLabel(asset.sourceKind),
+    borderColor: asset.dominantColor || "transparent",
+  }));
+  const subscribeProps = {
+    sources,
+    configOpen: sourceFormOpen,
+    sourceFilterId,
+    onSelectSource: selectSubscribeSource,
+    sourceName,
+    onSourceName: setSourceName,
+    sourceKind,
+    onSourceKind: (kind: SubscribeKind) => setSourceKind(kind),
+    sourceUrl,
+    onSourceUrl: setSourceUrl,
+    onPinterestInterval: () => setSourceInterval((n) => (n >= 360 ? 15 : n)),
+    sourceInterval,
+    onSourceInterval: setSourceInterval,
+    folderId,
+    folders,
+    onFolderId: setFolderId,
+    busy,
+    onCreate: () => void onCreateSource(),
+    onPull: (id: string) => void onPullSource(id),
+    onToggle: (id: string) => {
+      const source = subscribeSourceById(id);
+      if (source) void onToggleSource(source);
+    },
+    onDelete: (id: string) => {
+      const source = subscribeSourceById(id);
+      if (source) void onDeleteSource(source);
+    },
+    cards: subscribeCards,
+    selectedId: selected?.id ?? null,
+    onCardPointerDown: (id: string, event: ReactPointerEvent<HTMLButtonElement>) => {
+      const asset = assets.find((item) => item.id === id);
+      if (asset) onLibCardPointerDown(asset, event);
+    },
+    onCardPointerMove: onLibCardPointerMove,
+    onCardPointerUp: (id: string) => {
+      const asset = assets.find((item) => item.id === id);
+      if (asset) onLibCardPointerUp(asset);
+    },
+    onCardPointerCancel: onLibCardPointerCancel,
+    selectedIds: libSelected,
+  };
+  const genResultCards = assets.map((asset) => ({
+    id: asset.id,
+    filename: asset.filename,
+    thumbSrc: libraryRoot ? assetThumbSrc(libraryRoot, asset, gridThumbSide) : null,
+    width: asset.width,
+    height: asset.height,
+    background: asset.dominantColor || undefined,
+    badge: sourceKindLabel(asset.sourceKind),
+    borderColor: asset.dominantColor || "transparent",
+  }));
+  const generateProps = {
+    view: generateView,
+    categories: promptCategories,
+    categoryId: promptCategoryId,
+    editingId: editingPromptId,
+    onOpenPrompts: (event: MouseEvent<HTMLAnchorElement>) =>
+      spaNav(event, () => {
+        setGenerateView("prompt");
+        setPromptCategoryId(null);
+        setPromptFormCategoryId(null);
+        setPromptFormOpen(false);
+        setEditingPromptId(null);
+        setPickedGen(null);
+        setSelected(null);
+        setPicked(null);
+      }),
+    onOpenCategory: (id: string, event: MouseEvent<HTMLAnchorElement>) =>
+      spaNav(event, () => {
+        setGenerateView("prompt");
+        setPromptCategoryId(id);
+        if (!editingPromptId) setPromptFormCategoryId(id);
+        setPromptFormOpen(false);
+        setPickedGen(null);
+        setSelected(null);
+        setPicked(null);
+      }),
+    onCreateCategory: () => void onCreatePromptCategory(),
+    onDeleteCategory: (id: string, event: MouseEvent<HTMLButtonElement>) => {
+      const category = promptCategories.find((item) => item.id === id);
+      if (category) void onDeletePromptCategory(category, event);
+    },
+    onOpenGenerate: (event: MouseEvent<HTMLAnchorElement>) =>
+      spaNav(event, () => {
+        setGenerateView("generate");
+        setSelected(null);
+        setPicked(null);
+      }),
+    onOpenCreated: (event: MouseEvent<HTMLAnchorElement>) =>
+      spaNav(event, () => {
+        setGenerateView("created");
+        setPickedGen(null);
+        setSelected(null);
+        setPicked(null);
+        setStatus("");
+      }),
+    formOpen: promptFormOpen,
+    promptName,
+    onPromptName: setPromptName,
+    formCategoryId: promptFormCategoryId,
+    onFormCategoryId: setPromptFormCategoryId,
+    promptBody,
+    onPromptBody: setPromptBody,
+    imagePath: promptImagePath,
+    onBindImage: bindPromptImage,
+    onImageDropFailed: () => setStatus("拖入失败：拿不到文件路径，请点「选择图片」"),
+    onImagePreviewFailed: () => {
+      console.warn("[inspirex]", { event: "prompt_image_preview_fail", path: promptImagePath });
+      setStatus("参考图无法显示，请确认文件仍在原位置");
+    },
+    onClearImage: () => setPromptImagePath(null),
+    onSavePreset: () => void onSavePromptPreset(),
+    onCancelForm: resetPromptForm,
+    onPickImage: () => void onPickPromptImage(),
+    onMineImage: () => void onMinePromptFromImage(),
+    busy,
+    presets: promptPresets,
+    visiblePresets: visiblePromptPresets,
+    onApplyPreset: (id: string) => {
+      const preset = promptPresets.find((item) => item.id === id);
+      if (preset) applyPromptPreset(preset);
+    },
+    onEditPreset: (preset: {
+      id: string;
+      name: string;
+      body: string;
+      imagePath?: string | null;
+      categoryId?: string | null;
+    }) => {
+      setEditingPromptId(preset.id);
+      setPromptName(preset.name);
+      setPromptBody(preset.body);
+      setPromptImagePath(preset.imagePath || null);
+      setPromptFormCategoryId(preset.categoryId || null);
+      setPromptFormOpen(true);
+    },
+    onDeletePreset: (id: string) => {
+      const preset = promptPresets.find((item) => item.id === id);
+      if (preset) void onDeletePromptPreset(preset);
+    },
+    appliedId: appliedPromptId,
+    onClearApplied: () => setAppliedPromptId(null),
+    genPrompt,
+    onGenPrompt: (value: string) => {
+      setGenPrompt(value);
+      setAppliedPromptId(null);
+    },
+    genN,
+    onGenN: setGenN,
+    genSize,
+    onGenSize: setGenSize,
+    folderId,
+    folders,
+    onFolderId: setFolderId,
+    imageGenProvider: info?.imageGenProvider,
+    onGenerate: () => void onGenerate(),
+    canImport: Boolean(importableJob),
+    onImport: (jobId?: string) => void onImportGen(jobId),
+    onSaveCurrent: () => void onSaveCurrentAsPreset(),
+    activeJob: genJob,
+    filterId: genFilterId,
+    onClearFilter: () => setGenFilterId(null),
+    staging: genStaging,
+    onOpenStaging: openGenDetail,
+    picked: pickedGen,
+    pickedJob: pickedGenJob,
+    onClosePicked: () => setPickedGen(null),
+    onRevealPicked: (path: string) => void onRevealGen(path),
+    tagFilter,
+    resultCards: genResultCards,
+    selectedId: selected?.id ?? null,
+    onCardPointerDown: (id: string, event: ReactPointerEvent<HTMLButtonElement>) => {
+      const asset = assets.find((item) => item.id === id);
+      if (asset) onLibCardPointerDown(asset, event);
+    },
+    onCardPointerMove: onLibCardPointerMove,
+    onCardPointerUp: (id: string) => {
+      const asset = assets.find((item) => item.id === id);
+      if (asset) onLibCardPointerUp(asset);
+    },
+    onCardPointerCancel: onLibCardPointerCancel,
+  };
+  const collectCards = collectAssets.map((asset) => {
+    const copy = collectCardCopy(asset);
+    return {
+      id: asset.id,
+      title: copy.title,
+      tags: copy.tags,
+      duration: copy.duration,
+      video: collectIsVideo(asset.filename),
+      thumbSrc: libraryRoot ? assetThumbSrc(libraryRoot, asset, gridThumbSide) : null,
+      width: asset.width,
+      height: asset.height,
+      background: asset.dominantColor || undefined,
+    };
+  });
   const selecting =
-    currentModule === "library" && (browseSelected.size > 0 || libSelected.size > 0);
+    currentModule !== "settings" && (browseSelected.size > 0 || libSelected.size > 0);
   const mainStyle = {
     "--grid-min": `${Math.round((GRID_CELL_BASE * gridScale) / 100)}px`,
   } as CSSProperties;
@@ -5830,6 +6079,12 @@ export default function App() {
       className={`app ${detailOpen ? "app-detail-open" : ""} ${selecting ? "app-selecting" : ""}`}
       style={{ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties}
     >
+      {marqueeBox ? (
+        <div
+          className="marquee-rect"
+          style={{ left: marqueeBox.x, top: marqueeBox.y, width: marqueeBox.w, height: marqueeBox.h }}
+        />
+      ) : null}
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-name">灵犀</div>
@@ -5881,6 +6136,7 @@ export default function App() {
                   setOrganizeInbox(false);
                   setOrganizeDim(group.dim);
                   setOrganizeBucket(null);
+                  selectOrganizeBucket(group.dim, null);
                 }}
               >
                 全部
@@ -5901,6 +6157,7 @@ export default function App() {
                     setOrganizeInbox(false);
                     setOrganizeDim(group.dim);
                     setOrganizeBucket(row.label);
+                    selectOrganizeBucket(group.dim, row.label);
                   }}
                 >
                   {row.hasChildren ? (
@@ -6517,167 +6774,41 @@ export default function App() {
             </NavSection>
         </>
         ) : sidebarModule === "subscribe" ? (
-        <>
-          <button
-            type="button"
-            className={`nav-item ${!sourceFormOpen && !sourceFilterId ? "active" : ""}`}
-            onClick={() => {
-              setSourceFormOpen(false);
-              setSourceFilterId(null);
-              setSelected(null);
-              setPicked(null);
-            }}
-          >
-            全部
-          </button>
-          {sources.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              className={`nav-item ${!sourceFormOpen && sourceFilterId === s.id ? "active" : ""}`}
-              title={s.url}
-              onClick={() => {
-                setSourceFormOpen(false);
-                setSourceFilterId(s.id);
-                setSelected(null);
-                setPicked(null);
-              }}
-            >
-              {s.name}
-            </button>
-          ))}
-          {sources.length === 0 ? (
-            <p className="hint">还没有订阅源。点右上角「配置」添加。</p>
-          ) : null}
-        </>
+          <SubscribeView slot="sidebar" {...subscribeProps} />
         ) : sidebarModule === "cloud" ? (
-        <>
-          <p className="nav-hint">
-            克隆原文件到此目录。与百度云盘的同步请在百度网盘客户端里把该文件夹配成同步目录。
-          </p>
-          <div className="nav-item active" title={cloudPath || undefined}>
-            云盘
-          </div>
-        </>
+          <CloudView
+            slot="sidebar"
+            cloudPath={cloudPath}
+            listing={listing}
+            browseError={browseError}
+            pickedPath={picked?.path ?? null}
+            onOpenFolder={(path) => {
+              setPicked(null);
+              setBrowsePath(path);
+            }}
+            onPickMedia={setPicked}
+          />
         ) : sidebarModule === "collect" ? (
-        <>
-          <button
-            type="button"
-            className={`nav-item ${!collectSource ? "active" : ""}`}
-            onClick={() => setCollectSource(null)}
-          >
-            全部存档
-            <span className="nav-count">{collects.length}</span>
-          </button>
-          {collectGroups.map((g) => (
-            <button
-              key={g.key}
-              type="button"
-              className={`nav-item ${collectSource === g.key ? "active" : ""}`}
-              onClick={() => setCollectSource(g.key)}
-            >
-              {g.label}
-              <span className="nav-count">{g.count}</span>
-            </button>
-          ))}
-        </>
+          <CollectView
+            slot="sidebar"
+            archiveCount={collects.length}
+            groups={collectGroups}
+            sourceKey={collectSource}
+            onSelectSource={setCollectSource}
+            url={collectUrl}
+            onUrl={setCollectUrl}
+            busy={busy}
+            onSubmit={() => void onCollect()}
+            cards={collectCards}
+            selectedId={selected?.id ?? null}
+            selectedIds={libSelected}
+            onCardPointerDown={onCollectCardPointerDown}
+            onCardPointerMove={onLibCardPointerMove}
+            onCardPointerUp={onCollectCardPointerUp}
+            onCardPointerCancel={onLibCardPointerCancel}
+          />
         ) : (
-        <>
-          <div className={`nav-row ${generateView === "prompt" && !promptCategoryId ? "active" : ""}`}>
-            <a
-              className={`nav-item ${generateView === "prompt" && !promptCategoryId ? "active" : ""}`}
-              href={PATHS.generatePrompt}
-              onClick={(e) =>
-                spaNav(e, () => {
-                  setGenerateView("prompt");
-                  setPromptCategoryId(null);
-                  setPromptFormCategoryId(null);
-                  setPromptFormOpen(false);
-                  setEditingPromptId(null);
-                  setPickedGen(null);
-                  setSelected(null);
-                  setPicked(null);
-                })
-              }
-            >
-              prompt
-            </a>
-            <button
-              type="button"
-              className="nav-tag-apply nav-add-always"
-              title="新建 prompt 分类"
-              aria-label="新建 prompt 分类"
-              onClick={onCreatePromptCategory}
-            >
-              +
-            </button>
-          </div>
-          {promptCategories.map((c) => (
-            <div
-              key={c.id}
-              className={`nav-row nav-sub ${generateView === "prompt" && promptCategoryId === c.id ? "active" : ""}`}
-            >
-              <a
-                className="nav-item"
-                href={promptCategoryPath(c.id)}
-                onClick={(e) =>
-                  spaNav(e, () => {
-                    setGenerateView("prompt");
-                    setPromptCategoryId(c.id);
-                    if (!editingPromptId) setPromptFormCategoryId(c.id);
-                    setPromptFormOpen(false);
-                    setPickedGen(null);
-                    setSelected(null);
-                    setPicked(null);
-                  })
-                }
-              >
-                {c.name}
-                {c.sourceKey ? <span className="nav-badge">片库</span> : null}
-                {c.itemCount ? <span className="nav-count">{c.itemCount}</span> : null}
-              </a>
-              {c.sourceKey ? null : (
-              <button
-                type="button"
-                className="nav-del"
-                title="删除分类（不删 prompt）"
-                aria-label={`删除分类 ${c.name}`}
-                onClick={(e) => onDeletePromptCategory(c, e)}
-              >
-                ×
-              </button>
-              )}
-            </div>
-          ))}
-          <a
-            className={`nav-item ${generateView === "generate" ? "active" : ""}`}
-            href={PATHS.generate}
-            onClick={(e) =>
-              spaNav(e, () => {
-                setGenerateView("generate");
-                setSelected(null);
-                setPicked(null);
-              })
-            }
-          >
-            AI生图
-          </a>
-          <a
-            className={`nav-item ${generateView === "created" ? "active" : ""}`}
-            href={PATHS.generateCreated}
-            onClick={(e) =>
-              spaNav(e, () => {
-                setGenerateView("created");
-                setPickedGen(null);
-                setSelected(null);
-                setPicked(null);
-                setStatus("");
-              })
-            }
-          >
-            AI作品集
-          </a>
-        </>
+          <GenerateScreen slot="sidebar" {...generateProps} />
         )}
         </div>
         <a
@@ -6839,11 +6970,31 @@ export default function App() {
                 onUseClip={setUseClip}
                 submitLabel="搜索"
               />
+              <button
+                type="button"
+                onClick={openBatchTag}
+                disabled={busy}
+                title="给已勾选的图片和视频贴上素材库侧栏里的标签"
+              >
+                批量标签
+              </button>
               <button type="button" className="primary" onClick={() => void refreshOrganize()} disabled={busy}>
                 {organizeAction === "rules" ? "整理中…" : "批量整理"}
               </button>
               <button type="button" onClick={openAiTag} disabled={busy || aiTag?.phase === "run"}>
                 {organizeAction === "ai" ? "打标中…" : "AI打标"}
+              </button>
+              <button
+                type="button"
+                onClick={toggleLibraryConceal}
+                disabled={busy}
+                title={
+                  concealLabel === "显示"
+                    ? "让已勾选的图片重新出现在素材库"
+                    : "从素材库隐藏已勾选的图片，整理里仍保留"
+                }
+              >
+                {concealLabel}
               </button>
             </div>
           ) : mode === "cloud" ? (
@@ -7145,7 +7296,7 @@ export default function App() {
 
         {viewFolderId ? (
           <section className="grid">
-            {folderMedia.length === 0 && folderAssets.length === 0 ? (
+            {shownFolderMedia.length === 0 && shownFolderAssets.length === 0 ? (
               <div className="empty">
                 <p>这个分类还是空的。</p>
                 <p className="hint">
@@ -7154,10 +7305,12 @@ export default function App() {
               </div>
             ) : (
               <>
-                {folderMedia.map((m) => (
+                {shownFolderMedia.map((m) => (
                   <div
                     key={m.path}
-                    className={`card ${picked?.path === m.path ? "card-active" : ""}`}
+                    data-pick-kind="path"
+                    data-pick-id={m.path}
+                    className={`card ${picked?.path === m.path ? "card-active" : ""} ${browseSelected.has(m.path) ? "card-selected" : ""}`}
                   >
                     <button
                       type="button"
@@ -7184,9 +7337,11 @@ export default function App() {
                     </button>
                   </div>
                 ))}
-                {folderAssets.map((a) => (
+                {shownFolderAssets.map((a) => (
                   <div
                     key={a.id}
+                    data-pick-kind="asset"
+                    data-pick-id={a.id}
                     className={`card ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
                     style={{ borderColor: a.dominantColor || "transparent" }}
                   >
@@ -7291,7 +7446,7 @@ export default function App() {
                 <p>正在连接{sourceLabel}…</p>
                 <p className="hint">{browsePath ?? browseRoot}</p>
               </div>
-            ) : visibleBrowseFolders.length === 0 && listing.media.length === 0 ? (
+            ) : visibleBrowseFolders.length === 0 && visibleBrowseMedia.length === 0 ? (
               <div className="empty">
                 <p>
                   {tagFilter
@@ -7353,9 +7508,11 @@ export default function App() {
                     </div>
                   </button>
                 ))}
-                {listing.media.map((m) => (
+                {visibleBrowseMedia.map((m) => (
                   <div
                     key={m.path}
+                    data-pick-kind="path"
+                    data-pick-id={m.path}
                     className={`card ${picked?.path === m.path ? "card-active" : ""} ${browseSelected.has(m.path) ? "card-selected" : ""}`}
                   >
                     <button
@@ -7417,6 +7574,8 @@ export default function App() {
                   {boardAssets.map((a) => (
                     <div
                       key={a.id}
+                      data-pick-kind="asset"
+                      data-pick-id={a.id}
                       className={`card ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
                       style={{ borderColor: a.dominantColor || "transparent" }}
                     >
@@ -7454,6 +7613,7 @@ export default function App() {
                           width={a.width}
                           height={a.height}
                           background={a.dominantColor || undefined}
+                          concealed={isHiddenAsset(libraryHidden, a.id)}
                         />
                         <div className="card-meta">
                           <span className="name">{a.filename}</span>
@@ -7465,6 +7625,8 @@ export default function App() {
                   {boardLinked.map((item) => (
                     <div
                       key={item.path}
+                      data-pick-kind="path"
+                      data-pick-id={item.path}
                       className={`card ${picked?.path === item.path ? "card-active" : ""} ${browseSelected.has(item.path) ? "card-selected" : ""}`}
                     >
                       <button
@@ -7502,7 +7664,7 @@ export default function App() {
                           setPicked(item);
                         }}
                       >
-                        <ExternalThumb item={item} />
+                        <ExternalThumb item={item} concealed={isHiddenPath(libraryHidden, item.path)} />
                         <div className="card-meta">
                           <span className="name">{item.name}</span>
                           <span className="badge">链接</span>
@@ -7514,18 +7676,23 @@ export default function App() {
               )
             ) : (
               <>
-                {organizeGroups(assets, organizeDim, organizeBucket).map((group) => (
+                {ruleBoard.boards.map((group) => (
                   <section key={group.label} className="organize-group">
                     <h2>
                       {organizeDim} · {group.label}
-                      <span className="nav-count">{group.items.length}</span>
+                      <span className="nav-count">{group.cards.length}</span>
                     </h2>
                     <div className="grid">
-                      {group.items.map((a) => (
+                      {group.cards.map((card) => {
+                        const asset = card.asset;
+                        if (asset) {
+                          return (
                         <div
-                          key={a.id}
-                          className={`card ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
-                          style={{ borderColor: a.dominantColor || "transparent" }}
+                          key={asset.id}
+                          data-pick-kind="asset"
+                          data-pick-id={asset.id}
+                          className={`card ${selected?.id === asset.id ? "card-active" : ""} ${libSelected.has(asset.id) ? "card-selected" : ""}`}
+                          style={{ borderColor: asset.dominantColor || "transparent" }}
                         >
                           <button
                             type="button"
@@ -7534,43 +7701,98 @@ export default function App() {
                             onClick={(e) => {
                               e.stopPropagation();
                               if (e.shiftKey) {
-                                selectOrganizeRange(a.id, organizeVisibleIds);
+                                selectOrganizeRange(asset.id, organizeVisibleIds);
                                 return;
                               }
-                              toggleLibSelect(a.id);
+                              toggleLibSelect(asset.id);
                             }}
                           >
-                            {libSelected.has(a.id) ? "✓" : ""}
+                            {libSelected.has(asset.id) ? "✓" : ""}
                           </button>
                           <button
                             type="button"
                             className="card-body"
-                            title={organizeTagText(a.tags)}
-                            onClick={() => openAssetDetail(a)}
+                            title={organizeTagText(asset.tags)}
+                            onClick={() => openAssetDetail(asset)}
                           >
                             <RatioThumb
-                              src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
-                              alt={a.filename}
-                              cacheKey={a.id}
-                              width={a.width}
-                              height={a.height}
-                              background={a.dominantColor || undefined}
+                              src={libraryRoot ? assetThumbSrc(libraryRoot, asset, gridThumbSide) : null}
+                              alt={asset.filename}
+                              cacheKey={asset.id}
+                              width={asset.width}
+                              height={asset.height}
+                              background={asset.dominantColor || undefined}
+                              concealed={isHiddenAsset(libraryHidden, asset.id)}
                             />
                             <div className="card-meta">
-                              <span className="name">{a.filename}</span>
+                              <span className="name">{asset.filename}</span>
                               <span className="badge">
-                                {contentTagText(a.tags)
-                                  ? `${group.label} · ${contentTagText(a.tags)}`
+                                {contentTagText(asset.tags)
+                                  ? `${group.label} · ${contentTagText(asset.tags)}`
                                   : group.label}
                               </span>
                             </div>
                           </button>
                         </div>
-                      ))}
+                          );
+                        }
+                        const item = card.link;
+                        if (!item) return null;
+                        return (
+                          <div
+                            key={item.path}
+                            data-pick-kind="path"
+                            data-pick-id={item.path}
+                            className={`card ${picked?.path === item.path ? "card-active" : ""} ${browseSelected.has(item.path) ? "card-selected" : ""}`}
+                          >
+                            <button
+                              type="button"
+                              className="card-check"
+                              title="勾选 / 取消（Shift 连选）"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const key = `path:${item.path}`;
+                                if (e.shiftKey) {
+                                  selectOrganizeRange(key, organizeVisibleIds);
+                                  return;
+                                }
+                                libAnchorRef.current = key;
+                                setBrowseSelected((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(item.path)) next.delete(item.path);
+                                  else next.add(item.path);
+                                  return next;
+                                });
+                              }}
+                            >
+                              {browseSelected.has(item.path) ? "✓" : ""}
+                            </button>
+                            <button
+                              type="button"
+                              className="card-body"
+                              title={item.path}
+                              onClick={(e) => {
+                                if (e.shiftKey) {
+                                  selectOrganizeRange(`path:${item.path}`, organizeVisibleIds);
+                                  return;
+                                }
+                                setSelected(null);
+                                setPicked(item);
+                              }}
+                            >
+                              <ExternalThumb item={item} concealed={isHiddenPath(libraryHidden, item.path)} />
+                              <div className="card-meta">
+                                <span className="name">{item.name}</span>
+                                <span className="badge">链接 · {group.label}</span>
+                              </div>
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </section>
                 ))}
-                {organizeGroups(assets, organizeDim, organizeBucket).length === 0 ? (
+                {ruleBoard.boards.length === 0 ? (
                   <div className="empty">
                     <p>这一维还没有可归类的图片。</p>
                   </div>
@@ -7579,133 +7801,38 @@ export default function App() {
             )}
           </section>
         ) : mode === "cloud" ? (
-          <section className="grid">
-            {!listing ? (
-              <div className="empty">
-                <p>{browseError ? "云盘目录不可用" : "正在打开云盘…"}</p>
-                <p className="hint">{browseError || cloudPath}</p>
-              </div>
-            ) : listing.folders.length === 0 && listing.media.length === 0 ? (
-              <div className="empty">
-                <p>云盘还是空的。</p>
-                <p className="hint">
-                  在其他页面勾选素材，点「存档到云盘」。原文件会克隆到 {cloudPath || "云盘目录"}，源文件留在原地。
-                </p>
-              </div>
-            ) : (
-              <>
-                {listing.folders.map((f) => (
-                  <button
-                    key={f.path}
-                    type="button"
-                    className="card folder-card"
-                    onClick={() => {
-                      setPicked(null);
-                      setBrowsePath(f.path);
-                    }}
-                  >
-                    <div className="thumb folder-thumb">文件夹</div>
-                    <div className="card-meta">
-                      <span className="name">{f.name}</span>
-                      <span className="badge">DIR</span>
-                    </div>
-                  </button>
-                ))}
-                {listing.media.map((m) => (
-                  <div
-                    key={m.path}
-                    className={`card ${picked?.path === m.path ? "card-active" : ""}`}
-                  >
-                    <button type="button" className="card-body" onClick={() => setPicked(m)}>
-                      <ExternalThumb item={m} />
-                      <div className="card-meta">
-                        <span className="name">{m.name}</span>
-                        <span className="badge">克隆</span>
-                      </div>
-                    </button>
-                  </div>
-                ))}
-              </>
-            )}
-          </section>
+          <CloudView
+            slot="grid"
+            cloudPath={cloudPath}
+            listing={listing}
+            browseError={browseError}
+            pickedPath={picked?.path ?? null}
+            selectedPaths={browseSelected}
+            onOpenFolder={(path) => {
+              setPicked(null);
+              setBrowsePath(path);
+            }}
+            onPickMedia={setPicked}
+          />
         ) : mode === "collect" ? (
-          <section className="panel">
-            <div className="form-card">
-              <label className="tag-label">
-                链接
-                <textarea
-                  rows={3}
-                  value={collectUrl}
-                  onChange={(e) => setCollectUrl(e.target.value)}
-                  placeholder="粘贴链接，或整段分享文案"
-                />
-              </label>
-              <p className="hint">
-                会自动识别文案里的第一条链接。直链会下载该文件。公开网页抽取图片和视频（遵守 robots.txt，图片最多 30、视频最多 8，单个视频 200MB），出处记为这条链接。小红书分享只保存这一条笔记里的图片、图集或一条视频，不登录、不翻页。其他登录墙站点请改用订阅盯梢。
-              </p>
-              <button
-                type="button"
-                className="primary"
-                disabled={busy || !collectUrl.trim()}
-                onClick={() => void onCollect()}
-              >
-                收藏
-              </button>
-            </div>
-            <section className="grid collect-grid">
-              {collectAssets.length === 0 ? (
-                <div className="empty">
-                  <p>
-                    {collectSource
-                      ? "这个来源还没有收藏。"
-                      : "还没有收藏。粘贴一条链接，图片、图集或视频会入库并记下出处。"}
-                  </p>
-                </div>
-              ) : (
-                collectAssets.map((a) => {
-                  const copy = collectCardCopy(a);
-                  const video = collectIsVideo(a);
-                  return (
-                    <button
-                      key={a.id}
-                      type="button"
-                      className={`card collect-card ${selected?.id === a.id ? "card-active" : ""}`}
-                      onPointerDown={(e) => onLibCardPointerDown(a, e)}
-                      onPointerMove={onLibCardPointerMove}
-                      onPointerUp={() => onLibCardPointerUp(a)}
-                      onPointerCancel={onLibCardPointerCancel}
-                      title={copy.title}
-                    >
-                      <div className="collect-cover">
-                        <RatioThumb
-                          src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
-                          alt={copy.title}
-                          cacheKey={a.id}
-                          width={a.width}
-                          height={a.height}
-                          background={a.dominantColor || undefined}
-                        />
-                        {video ? (
-                          <span className="thumb-play" aria-hidden>
-                            ▶
-                          </span>
-                        ) : null}
-                      </div>
-                      <p className="collect-title">{copy.title}</p>
-                      {copy.tags.length > 0 || copy.duration ? (
-                        <p className="collect-chips">
-                          {copy.tags.map((tag) => (
-                            <span key={tag}>{tag}</span>
-                          ))}
-                          {copy.duration ? <span>{copy.duration}</span> : null}
-                        </p>
-                      ) : null}
-                    </button>
-                  );
-                })
-              )}
-            </section>
-          </section>
+          <CollectView
+            slot="panel"
+            archiveCount={collects.length}
+            groups={collectGroups}
+            sourceKey={collectSource}
+            onSelectSource={setCollectSource}
+            url={collectUrl}
+            onUrl={setCollectUrl}
+            busy={busy}
+            onSubmit={() => void onCollect()}
+            cards={collectCards}
+            selectedId={selected?.id ?? null}
+            selectedIds={libSelected}
+            onCardPointerDown={onCollectCardPointerDown}
+            onCardPointerMove={onLibCardPointerMove}
+            onCardPointerUp={onCollectCardPointerUp}
+            onCardPointerCancel={onLibCardPointerCancel}
+          />
         ) : mode === "settings" ? (
           <SettingsPanel
             onSaved={() => {
@@ -7715,630 +7842,10 @@ export default function App() {
               setStatus("已保存 AI 服务配置");
             }}
           />
-        ) : mode === "subscribe" && sourceFormOpen ? (
-          <section className="panel subscribe-config">
-              <div className="subscribe-config-layout">
-              <div className="form-card">
-              <label className="tag-label">
-                名称
-                <input
-                  value={sourceName}
-                  onChange={(e) => setSourceName(e.target.value)}
-                  placeholder="例如 Unsplash 建筑"
-                />
-              </label>
-              <label className="tag-label">
-                类型
-                <select
-                  value={sourceKind}
-                  onChange={(e) => setSourceKind(e.target.value as "rss" | "url_list" | "html_page")}
-                >
-                  <option value="rss">RSS / Atom</option>
-                  <option value="html_page">公开网页（抽图片）</option>
-                  <option value="url_list">图片 URL 列表</option>
-                </select>
-              </label>
-              <label className="tag-label">
-                {pinterestWatch ? "Pinterest 看板 URL" : sourceKind === "rss"
-                  ? "Feed URL"
-                  : sourceKind === "html_page"
-                    ? "网页 URL"
-                    : "图片 URL（空格或换行分隔）"}
-                <textarea
-                  rows={3}
-                  value={sourceUrl}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setSourceUrl(v);
-                    if (isPinterestUrl(v)) {
-                      setSourceInterval((n) => (n >= 360 ? 15 : n));
-                    }
-                  }}
-                  placeholder={
-                    sourceKind === "rss"
-                      ? "https://example.com/feed.xml 或 Pinterest 看板 URL"
-                      : sourceKind === "html_page"
-                        ? "https://example.com/gallery 或 Pinterest 看板 URL"
-                        : "https://…/a.jpg\nhttps://…/b.png"
-                  }
-                />
-              </label>
-              <div className="form-row">
-                <label className="tag-label">
-                  间隔（分钟）
-                  <input
-                    type="number"
-                    min={5}
-                    value={sourceInterval}
-                    onChange={(e) => setSourceInterval(Number(e.target.value) || 360)}
-                  />
-                </label>
-                <label className="tag-label">
-                  入库分类
-                  <select
-                    value={folderId || ""}
-                    onChange={(e) => setFolderId(e.target.value || null)}
-                  >
-                    <option value="">（未分类）</option>
-                    {folders.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-              <p className="hint">
-                {pinterestWatch
-                  ? "检测到 Pinterest：将登记为插件盯梢（默认 15 分钟）。请加载 Chrome 插件并登录，插件会自动打开看板、滚动收集新 Pin 入库。后端不直连 Pinterest。"
-                  : "公开 RSS 或静态网页即可（遵守 robots.txt，每次最多 30 张）。Pinterest 看板直接粘贴 URL 即可自动盯梢。"}
-              </p>
-              <button type="button" className="primary" disabled={busy} onClick={onCreateSource}>
-                {pinterestWatch ? "添加盯梢" : "添加并拉取"}
-              </button>
-              </div>
-              <div className="subscribe-sources">
-            {sources.length === 0 ? (
-              <div className="empty">
-                <p>还没有订阅源。左侧填写后添加，可粘贴 Pinterest 看板 URL，由插件自动盯梢入库。</p>
-              </div>
-            ) : (
-              sources.map((s) => (
-                <div
-                  key={s.id}
-                  className={`source-card ${s.enabled ? "" : "dim"}`}
-                >
-                  <div>
-                    <div className="name">{s.name}</div>
-                    <div className="hint">
-                      {sourceKindLabel(s.kind)}
-                      {s.kind === "plugin_watch"
-                        ? s.enabled
-                          ? isPinterestUrl(s.url)
-                            ? " · 自动盯梢中（插件可后台打开看板）"
-                            : " · 盯梢中（需保持页面打开）"
-                          : " · 已暂停"
-                        : ""}
-                      {" · "}
-                      {s.url}
-                    </div>
-                    <div className="hint">
-                      {s.lastRunAt
-                        ? `上次 ${new Date(s.lastRunAt).toLocaleString()}`
-                        : s.kind === "plugin_watch"
-                          ? "尚未扫描"
-                          : "尚未拉取"}
-                      {s.lastError ? ` · ${s.lastError}` : ""}
-                    </div>
-                  </div>
-                  <div className="source-actions">
-                    {s.kind === "plugin_watch" ? null : (
-                      <button type="button" className="primary" disabled={busy} onClick={(e) => { e.stopPropagation(); onPullSource(s.id); }}>
-                        立即拉取
-                      </button>
-                    )}
-                    <button type="button" onClick={(e) => { e.stopPropagation(); onToggleSource(s); }}>
-                      {s.enabled ? "暂停" : "启用"}
-                    </button>
-                    <button type="button" onClick={() => {
-                      setSourceFilterId(s.id);
-                      setSourceFormOpen(false);
-                      setSelected(null);
-                      setPicked(null);
-                    }}>
-                      查看素材
-                    </button>
-                    <button type="button" className="danger" onClick={(e) => { e.stopPropagation(); onDeleteSource(s); }}>
-                      删除
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-              </div>
-              </div>
-          </section>
         ) : mode === "subscribe" ? (
-              <section className="grid">
-                {assets.length === 0 ? (
-                  <div className="empty">
-                    <p>
-                      {sourceFilterId
-                        ? "这个订阅源还没有入库图片。点「配置」拉取，或在左侧看全部。"
-                        : "还没有订阅入库的图片。点右上角「配置」添加 RSS、公开网页或 Pinterest 看板。"}
-                    </p>
-                  </div>
-                ) : (
-                  assets.map((a) => (
-                    <div
-                      key={a.id}
-                      className={`card ${selected?.id === a.id ? "card-active" : ""}`}
-                      style={{ borderColor: a.dominantColor || "transparent" }}
-                    >
-                      <button
-                        type="button"
-                        className="card-body"
-                        onPointerDown={(e) => onLibCardPointerDown(a, e)}
-                        onPointerMove={onLibCardPointerMove}
-                        onPointerUp={() => onLibCardPointerUp(a)}
-                        onPointerCancel={onLibCardPointerCancel}
-                        title="单击详情 · 拖动可拖出"
-                      >
-                        <RatioThumb
-                          src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
-                          alt={a.filename}
-                          cacheKey={a.id}
-                          width={a.width}
-                          height={a.height}
-                          background={a.dominantColor || undefined}
-                        />
-                        <div className="card-meta">
-                          <span className="name">{a.filename}</span>
-                          <span className="badge">{sourceKindLabel(a.sourceKind)}</span>
-                        </div>
-                      </button>
-                    </div>
-                  ))
-                )}
-              </section>
-        ) : mode === "generate" && generateView === "prompt" ? (
-          <section className="panel">
-            {promptFormOpen ? (
-            <div className="form-card">
-              <div className="prompt-form-layout">
-                <div className="prompt-form-fields">
-              <label className="tag-label">
-                名称
-                <input
-                  value={promptName}
-                  onChange={(e) => setPromptName(e.target.value)}
-                  placeholder="例如 暖色静物"
-                />
-              </label>
-              <label className="tag-label">
-                分类
-                <select
-                  value={promptFormCategoryId || ""}
-                  onChange={(e) => setPromptFormCategoryId(e.target.value || null)}
-                >
-                  <option value="">（未分类）</option>
-                  {promptCategories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="tag-label">
-                提示词
-                <textarea
-                  rows={5}
-                  value={promptBody}
-                  onChange={(e) => setPromptBody(e.target.value)}
-                  placeholder="例如：暖色陶罐静物，侧光，胶片质感"
-                />
-              </label>
-                </div>
-                <div className="prompt-image-pane">
-                  <div className="prompt-image-label">图片</div>
-                  <div
-                    className={`prompt-image-frame${promptImagePath ? "" : " prompt-image-empty"}`}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      const files = Array.from(e.dataTransfer.files);
-                      const path = files
-                        .map((f) => (f as File & { path?: string }).path)
-                        .find((p): p is string => Boolean(p));
-                      if (path) bindPromptImage(path);
-                      else setStatus("拖入失败：拿不到文件路径，请点「选择图片」");
-                    }}
-                  >
-                    {promptImagePath ? (
-                      <img
-                        src={convertFileSrc(promptImagePath)}
-                        alt={fileBaseName(promptImagePath)}
-                        onError={() => {
-                          console.warn("[inspirex]", {
-                            event: "prompt_image_preview_fail",
-                            path: promptImagePath,
-                          });
-                          setStatus("参考图无法显示，请确认文件仍在原位置");
-                        }}
-                      />
-                    ) : (
-                      <span>选择或拖入参考图，与这条提示词关联</span>
-                    )}
-                  </div>
-                </div>
-              </div>
-              <p className="hint">集中管理常用生图提示词。保存后可在「AI生图」一键填入。图片只链接原文件，不另存副本。</p>
-              <div className="prompt-form-footer">
-                <div className="form-actions">
-                  <button type="button" className="primary" disabled={busy} onClick={onSavePromptPreset}>
-                    {editingPromptId ? "保存修改" : "保存"}
-                  </button>
-                  <button type="button" onClick={resetPromptForm}>
-                    取消
-                  </button>
-                </div>
-                <div className="form-actions">
-                  <button type="button" onClick={onPickPromptImage} disabled={busy}>
-                    选择图片
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onMinePromptFromImage}
-                    disabled={busy || !promptImagePath}
-                    title="根据参考图逆向生成名称和提示词"
-                  >
-                    挖掘
-                  </button>
-                  {promptImagePath ? (
-                    <button type="button" onClick={() => setPromptImagePath(null)}>
-                      清除
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            </div>
-            ) : visiblePromptPresets.length === 0 ? (
-              <div className="empty">
-                <p>
-                  {promptPresets.length === 0
-                    ? "还没有常用 prompt。可点右上角「同步片库」接入 VPromptStore，或「添加」自己写一条。"
-                    : "这个分类还没有 prompt。点「添加」写入，或先看全部。"}
-                </p>
-              </div>
-            ) : (
-              <section className="grid result-grid">
-              {visiblePromptPresets.map((p) => (
-                <div
-                  key={p.id}
-                  className={`card prompt-tile ${editingPromptId === p.id ? "card-active" : ""}`}
-                >
-                  <button
-                    type="button"
-                    className="card-body"
-                    onClick={() => applyPromptPreset(p)}
-                    title="用于生图"
-                  >
-                    <div className="prompt-tile-image">
-                      {p.imagePath ? (
-                        <img src={convertFileSrc(p.imagePath)} alt={p.name} />
-                      ) : (
-                        <span className="prompt-tile-ph">{p.name.slice(0, 2) || "P"}</span>
-                      )}
-                    </div>
-                    <div className="card-meta prompt-tile-caption">
-                      <span className="name">
-                        {p.name}
-                        {p.sourceKind === "vprompt" ? (
-                          <span className="nav-badge">片库</span>
-                        ) : null}
-                      </span>
-                      <span className="prompt-tile-text">{p.body}</span>
-                    </div>
-                  </button>
-                  <div className="prompt-tile-actions">
-                    <button
-                      type="button"
-                      title="编辑"
-                      onClick={() => {
-                        setEditingPromptId(p.id);
-                        setPromptName(p.name);
-                        setPromptBody(p.body);
-                        setPromptImagePath(p.imagePath || null);
-                        setPromptFormCategoryId(p.categoryId || null);
-                        setPromptFormOpen(true);
-                      }}
-                    >
-                      编辑
-                    </button>
-                    <button
-                      type="button"
-                      className="danger"
-                      title="删除"
-                      onClick={() => onDeletePromptPreset(p)}
-                    >
-                      删除
-                    </button>
-                  </div>
-                </div>
-              ))}
-              </section>
-            )}
-          </section>
+          <SubscribeView slot="main" {...subscribeProps} />
         ) : mode === "generate" && generateView !== "created" ? (
-          <section className="panel panel-split">
-            <div className="panel-left">
-            <div className="form-card">
-              {promptPresets.length > 0 ? (
-                <label className="tag-label">
-                  常用 prompt
-                  <select
-                    value={appliedPromptId || ""}
-                    onChange={(e) => {
-                      const id = e.target.value;
-                      if (!id) {
-                        setAppliedPromptId(null);
-                        return;
-                      }
-                      const preset = promptPresets.find((x) => x.id === id);
-                      if (preset) applyPromptPreset(preset);
-                    }}
-                  >
-                    <option value="">（直接填写）</option>
-                    {promptCategories.map((c) => {
-                      const items = promptPresets.filter((p) => p.categoryId === c.id);
-                      if (items.length === 0) return null;
-                      return (
-                        <optgroup key={c.id} label={c.name}>
-                          {items.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                        </optgroup>
-                      );
-                    })}
-                    {promptPresets.filter((p) => !p.categoryId).length > 0 ? (
-                      <optgroup label={promptCategories.length ? "未分类" : "常用 prompt"}>
-                        {promptPresets
-                          .filter((p) => !p.categoryId)
-                          .map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                      </optgroup>
-                    ) : null}
-                  </select>
-                </label>
-              ) : null}
-              <label className="tag-label">
-                描述
-                <textarea
-                  rows={4}
-                  value={genPrompt}
-                  onChange={(e) => {
-                    setGenPrompt(e.target.value);
-                    setAppliedPromptId(null);
-                  }}
-                  placeholder="例如：暖色陶罐静物，侧光，胶片质感"
-                />
-              </label>
-              <div className="form-row">
-                <label className="tag-label">
-                  张数
-                  <input
-                    type="number"
-                    min={1}
-                    max={8}
-                    value={genN}
-                    onChange={(e) => setGenN(Math.min(8, Math.max(1, Number(e.target.value) || 1)))}
-                  />
-                </label>
-                <label className="tag-label">
-                  尺寸
-                  <select value={genSize} onChange={(e) => setGenSize(e.target.value)}>
-                    <option value="512x512">512×512</option>
-                    <option value="768x768">768×768</option>
-                    <option value="1024x1024">1024×1024</option>
-                    <option value="1280x720">1280×720（16:9）</option>
-                  </select>
-                </label>
-                <label className="tag-label">
-                  入库分类
-                  <select
-                    value={folderId || ""}
-                    onChange={(e) => setFolderId(e.target.value || null)}
-                  >
-                    <option value="">（未分类）</option>
-                    {folders.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-              <p className="hint">
-                {info?.imageGenProvider === "minimax"
-                  ? "当前 MiniMax。先生成预览，确认后再入库。服务商可在侧栏「设置」更改。"
-                  : info?.imageGenProvider === "openai_compat"
-                    ? "当前 OpenAI 兼容 Images API。先生成，再入库。服务商可在侧栏「设置」更改。"
-                    : "当前 mock。先生成占位图，再入库。侧栏「设置」可配置真实生图服务。"}
-              </p>
-              <div className="form-actions">
-                <button type="button" className="primary" disabled={busy} onClick={onGenerate}>
-                  {busy ? "处理中…" : "生成"}
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || !importableJob}
-                  onClick={() => onImportGen()}
-                >
-                  入库
-                </button>
-                <button type="button" disabled={busy || !genPrompt.trim()} onClick={onSaveCurrentAsPreset}>
-                  保存为常用
-                </button>
-              </div>
-            </div>
-            </div>
-            <div className="panel-right">
-              <div className="result-head">
-                <span>
-                  {pickedGen ? "详情" : "结果"}
-                  {pickedGen
-                    ? ` · ${fileBaseName(pickedGen.path)}`
-                    : genFilterId
-                      ? ` · 本次任务${genJob ? ` · ${jobStatusLabel(genJob.status)}` : ""}`
-                      : " · 全部"}
-                  {pickedGen
-                    ? ""
-                    : ` ${genJob?.status === "generated" ? `${genStaging.length} 张待入库` : `${assets.length} 张`}`}
-                </span>
-                {pickedGen ? (
-                  <button type="button" className="linkish linkish-sm" onClick={() => setPickedGen(null)}>
-                    返回结果
-                  </button>
-                ) : genFilterId ? (
-                  <button type="button" className="linkish linkish-sm" onClick={() => setGenFilterId(null)}>
-                    看全部
-                  </button>
-                ) : null}
-              </div>
-              {pickedGen ? (
-                <div className="gen-detail">
-                  {(pickedGenJob?.outputPaths?.length ?? 0) > 1 ? (
-                    <div className="gen-strip">
-                      {(pickedGenJob?.outputPaths ?? []).map((p) => (
-                        <button
-                          key={p}
-                          type="button"
-                          className={`card gen-strip-card ${pickedGen.path === p ? "card-active" : ""}`}
-                          onClick={() => openGenDetail(p, pickedGen.jobId)}
-                          title={fileBaseName(p)}
-                        >
-                          <RatioThumb src={convertFileSrc(p)} alt={fileBaseName(p)} cacheKey={`strip-${p}`} />
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-                  <div className="gen-detail-preview">
-                    <img src={convertFileSrc(pickedGen.path)} alt={fileBaseName(pickedGen.path)} />
-                  </div>
-                  <h2>{fileBaseName(pickedGen.path)}</h2>
-                  <dl>
-                    <div>
-                      <dt>描述</dt>
-                      <dd>{pickedGenJob?.prompt || "—"}</dd>
-                    </div>
-                    <div>
-                      <dt>尺寸</dt>
-                      <dd>{pickedGenJob?.size || "—"}</dd>
-                    </div>
-                    <div>
-                      <dt>模型</dt>
-                      <dd>
-                        {pickedGenJob
-                          ? `${pickedGenJob.provider}/${pickedGenJob.model}`
-                          : "—"}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>状态</dt>
-                      <dd>待入库</dd>
-                    </div>
-                    <div>
-                      <dt>路径</dt>
-                      <dd className="path-dd">{pickedGen.path}</dd>
-                    </div>
-                  </dl>
-                  <p className="hint">确认后再入库，写入素材库。同一任务会一并入库。</p>
-                  <div className="detail-actions">
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={busy || !pickedGenJob}
-                      onClick={() => onImportGen(pickedGen.jobId)}
-                    >
-                      {busy ? "处理中…" : "入库"}
-                    </button>
-                    <button type="button" onClick={() => onRevealGen(pickedGen.path)}>
-                      Finder 显示
-                    </button>
-                  </div>
-                </div>
-              ) : (
-              <section className="grid result-grid">
-                {genStaging.length > 0 ? (
-                  genStaging.map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      className="card"
-                      onClick={() => {
-                        if (!genJob) return;
-                        openGenDetail(p, genJob.id);
-                      }}
-                      title="单击查看详情"
-                    >
-                      <RatioThumb
-                        src={convertFileSrc(p)}
-                        alt={fileBaseName(p)}
-                        cacheKey={p}
-                      />
-                      <div className="card-meta">
-                        <span className="name">{fileBaseName(p)}</span>
-                        <span className="badge">待入库</span>
-                      </div>
-                    </button>
-                  ))
-                ) : assets.length === 0 ? (
-                      <div className="empty">
-                        <p>
-                          {tagFilter
-                            ? `没有带「${tagFilter}」标签的生成图。`
-                            : genJob?.status === "generated"
-                              ? "生成文件丢失，请重新生成。"
-                              : "填写左侧描述并生成，再在这里预览、入库。"}
-                        </p>
-                      </div>
-                ) : (
-                  assets.map((a) => (
-                    <button
-                      key={a.id}
-                      type="button"
-                      className={`card ${selected?.id === a.id ? "card-active" : ""}`}
-                      onPointerDown={(e) => onLibCardPointerDown(a, e)}
-                      onPointerMove={onLibCardPointerMove}
-                      onPointerUp={() => onLibCardPointerUp(a)}
-                      onPointerCancel={onLibCardPointerCancel}
-                      title="单击详情 · 拖动可拖出"
-                      style={{ borderColor: a.dominantColor || "transparent" }}
-                    >
-                      <RatioThumb
-                        src={libraryRoot ? assetThumbSrc(libraryRoot, a, gridThumbSide) : null}
-                        alt={a.filename}
-                        cacheKey={a.id}
-                        width={a.width}
-                        height={a.height}
-                        background={a.dominantColor || undefined}
-                      />
-                      <div className="card-meta">
-                        <span className="name">{a.filename}</span>
-                        <span className="badge">{sourceKindLabel(a.sourceKind)}</span>
-                      </div>
-                    </button>
-                  ))
-                )}
-              </section>
-              )}
-            </div>
-          </section>
+          <GenerateScreen slot="main" {...generateProps} />
         ) : linkedFoldersView ? (
           <section className="grid">
             {linkedSourceFolders.length === 0 ? (
@@ -8384,7 +7891,7 @@ export default function App() {
           </section>
         ) : (
           <section className="grid">
-            {(linkedFolderFilter ? libraryMedia.length === 0 : assets.length === 0 && libraryMedia.length === 0) ? (
+            {(linkedFolderFilter ? libraryShelfMedia.length === 0 : libraryShelfAssets.length === 0 && libraryShelfMedia.length === 0) ? (
               <div className="empty">
                 <p>
                   {linkedFolderFilter
@@ -8409,9 +7916,11 @@ export default function App() {
               </div>
             ) : (
               <>
-                {libraryMedia.map((m) => (
+                {libraryShelfMedia.map((m) => (
                   <div
                     key={m.path}
+                    data-pick-kind="path"
+                    data-pick-id={m.path}
                     className={`card ${picked?.path === m.path ? "card-active" : ""} ${browseSelected.has(m.path) ? "card-selected" : ""}`}
                   >
                     <button
@@ -8445,8 +7954,8 @@ export default function App() {
                   </div>
                 ))}
                 {(mode === "library"
-                  ? libraryAssetShelves(linkedFolderFilter ? [] : assets)
-                  : [{ key: "flat", title: "", items: linkedFolderFilter ? [] : assets }]
+                  ? libraryAssetShelves(linkedFolderFilter ? [] : libraryShelfAssets)
+                  : [{ key: "flat", title: "", items: linkedFolderFilter ? [] : libraryShelfAssets }]
                 ).map((shelf) => (
                   <div className="grid-shelf-block" key={shelf.key}>
                     {shelf.title ? (
@@ -8458,6 +7967,8 @@ export default function App() {
                     {shelf.items.map((a) => (
                 <div
                   key={a.id}
+                  data-pick-kind="asset"
+                  data-pick-id={a.id}
                   className={`card card-shelf-${inboundShelf(a.sourceKind)} ${selected?.id === a.id ? "card-active" : ""} ${libSelected.has(a.id) ? "card-selected" : ""}`}
                   style={{ borderColor: a.dominantColor || "transparent" }}
                 >
@@ -8544,7 +8055,7 @@ export default function App() {
               取消选择
             </button>
             <span className="selection-hint">
-              点分类旁 + 可虚拟放入 · 点标签旁 + 可贴标签 · Esc 取消
+              按住左键拖出选框 · 在图片上先停一下再拖 · Shift 追加 · Esc 取消
             </span>
           </div>
         ) : null}
@@ -8805,6 +8316,15 @@ export default function App() {
           onChanged={async () => {
             await applyOrganizeList();
           }}
+        />
+      ) : null}
+      {batchTagOpen ? (
+        <BatchTagDialog
+          tags={visibleFinderTags}
+          selectedCount={libSelected.size + browseSelected.size}
+          busy={busy}
+          onCancel={() => setBatchTagOpen(false)}
+          onApply={(names) => void applyBatchTags(names)}
         />
       ) : null}
       {aiTag ? (

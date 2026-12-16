@@ -91,7 +91,7 @@ const PICKER_MEDIA_CAP: usize = 400;
 const LOCAL_SKIP_NAMES: &[&str] = &["Library", "Applications", "Public", "Sites", "InspireX"];
 
 const ALL_LINKED_SCAN_CAP: usize = 2000;
-const WALK_SKIP_DIR_NAMES: &[&str] = &["InspireX", "node_modules", ".git"];
+const WALK_SKIP_DIR_NAMES: &[&str] = &["InspireX", "node_modules", ".git", "frameThumbnail"];
 const ALL_LINKED_VIRTUAL: &str = "inspirex://all";
 
 pub fn parse_browse_kind(kind: Option<&str>) -> &'static str {

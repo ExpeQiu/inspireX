@@ -105,8 +105,16 @@ pub fn set_asset_tags(
 pub fn organize_library(
     state: State<'_, Arc<AppState>>,
     asset_ids: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
 ) -> Result<crate::organize::OrganizeResult, String> {
-    rpc::organize_library(&state, asset_ids.as_deref())
+    rpc::organize_library(&state, asset_ids.as_deref(), paths.as_deref())
+}
+
+#[tauri::command]
+pub fn list_rule_path_tags(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::organize::PathRuleTags>, String> {
+    rpc::list_rule_path_tags(&state)
 }
 
 #[tauri::command]

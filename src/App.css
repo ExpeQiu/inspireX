@@ -153,6 +153,20 @@ input {
   font-size: 12px;
 }
 
+.marquee-rect {
+  position: fixed;
+  z-index: 40;
+  pointer-events: none;
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+html.is-marquee,
+html.is-marquee * {
+  user-select: none !important;
+  cursor: crosshair !important;
+}
+
 .brand {
   margin-bottom: 28px;
   padding: 4px 8px 16px;
@@ -954,6 +968,10 @@ button.primary {
   width: min(640px, 94vw);
 }
 
+.batch-tag-dialog {
+  width: min(420px, 94vw);
+}
+
 .ai-tag-list {
   max-height: min(480px, 58vh);
 }
@@ -1745,6 +1763,22 @@ button.danger {
   width: 100%;
   line-height: 0;
   position: relative;
+}
+
+.thumb-concealed {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 3;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(20, 18, 16, 0.78);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
 }
 
 .thumb-play {

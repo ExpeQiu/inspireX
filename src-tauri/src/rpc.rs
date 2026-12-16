@@ -607,8 +607,13 @@ pub fn set_asset_tags(state: &AppState, asset_id: String, tags: Vec<String>) -> 
 pub fn organize_library(
     state: &AppState,
     asset_ids: Option<&[String]>,
+    link_paths: Option<&[String]>,
 ) -> Result<crate::organize::OrganizeResult, String> {
-    crate::organize::organize_library(state, asset_ids)
+    crate::organize::organize_library(state, asset_ids, link_paths)
+}
+
+pub fn list_rule_path_tags(state: &AppState) -> Result<Vec<crate::organize::PathRuleTags>, String> {
+    crate::organize::list_rule_path_tags(state)
 }
 
 pub fn organize_subjects_ai(
@@ -1420,7 +1425,17 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
                 ),
                 _ => None,
             };
-            json_ok(organize_library(state, asset_ids.as_deref())?)
+            let link_paths = match args.get("paths") {
+                Some(value) if !value.is_null() => Some(
+                    serde_json::from_value::<Vec<String>>(value.clone()).map_err(|e| e.to_string())?,
+                ),
+                _ => None,
+            };
+            json_ok(organize_library(
+                state,
+                asset_ids.as_deref(),
+                link_paths.as_deref(),
+            )?)
         }
         "organize_subjects_ai" => {
             let asset_ids = match args.get("assetIds").or_else(|| args.get("asset_ids")) {
@@ -1451,6 +1466,7 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             )?)
         }
         "list_categorized_paths" => json_ok(list_categorized_paths(state)?),
+        "list_rule_path_tags" => json_ok(list_rule_path_tags(state)?),
         "list_categorized_asset_ids" => json_ok(list_categorized_asset_ids(state)?),
         "sync_subject_folders" => {
             let skip = match args.get("skip") {

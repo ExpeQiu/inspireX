@@ -171,6 +171,7 @@ pub fn run() {
             commands::create_tag,
             commands::set_asset_tags,
             commands::organize_library,
+            commands::list_rule_path_tags,
             commands::organize_subjects_ai,
             commands::list_categorized_asset_ids,
             commands::list_categorized_paths,
