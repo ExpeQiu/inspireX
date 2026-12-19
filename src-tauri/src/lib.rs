@@ -11,6 +11,8 @@ mod finder_tags;
 mod imagegen;
 mod ingest;
 mod library;
+mod life;
+mod mcp;
 mod models;
 mod organize;
 mod photos_meta;
@@ -232,8 +234,18 @@ pub fn run() {
             commands::collect_url,
             commands::get_cloud_status,
             commands::archive_to_cloud,
+            commands::life_snapshot,
+            commands::life_add,
+            commands::life_create_collection,
+            commands::life_rename_collection,
+            commands::life_delete_collection,
+            commands::life_assign,
+            commands::life_unassign,
+            commands::life_remove,
             commands::get_ai_settings,
             commands::set_ai_settings,
+            commands::get_mcp_settings,
+            commands::set_mcp_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building InspireX")

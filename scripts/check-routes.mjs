@@ -16,6 +16,7 @@ const PATHS = {
   generateCreated: "/generate/created",
   collect: "/collect",
   cloud: "/cloud",
+  life: "/life",
   settings: "/settings",
   organize: "/organize",
 };
@@ -32,6 +33,7 @@ function appModule(mode) {
   if (mode === "settings") return "settings";
   if (mode === "organize") return "organize";
   if (mode === "cloud") return "cloud";
+  if (mode === "life") return "life";
   if (mode === "collect") return "collect";
   if (mode === "subscribe") return "subscribe";
   return "library";
@@ -94,6 +96,7 @@ function toHref(state) {
   if (state.mode === "collected") return `${PATHS.collected}${queryOf(state)}`;
   if (state.mode === "collect") return `${PATHS.collect}${queryOf(state)}`;
   if (state.mode === "cloud") return `${PATHS.cloud}${queryOf(state)}`;
+  if (state.mode === "life") return PATHS.life;
   if (state.mode === "generate") {
     if (state.generateView === "prompt") {
       if (state.promptCategoryId) {
@@ -156,6 +159,7 @@ function parseAppUrl(pathname, search) {
   if (segs === PATHS.collected) return { ...base, mode: "collected", browsePath: null };
   if (segs === PATHS.collect) return { ...base, mode: "collect", browsePath: null };
   if (segs === PATHS.cloud) return { ...base, mode: "cloud" };
+  if (segs === PATHS.life) return { ...base, mode: "life", browsePath: null };
   const promptCatMatch = segs.match(/^\/generate\/prompt\/([^/]+)$/);
   if (promptCatMatch) {
     return {
@@ -233,6 +237,7 @@ const cases = [
   [{ ...empty, mode: "generate", generateView: "created" }, "/generate/created"],
   [{ ...empty, mode: "collect" }, "/collect"],
   [{ ...empty, mode: "cloud" }, "/cloud"],
+  [{ ...empty, mode: "life" }, "/life"],
   [
     { ...empty, mode: "cloud", browsePath: "/Users/expeqiu/InspireX/baiduyunpan/sub" },
     "/cloud?path=%2FUsers%2Fexpeqiu%2FInspireX%2Fbaiduyunpan%2Fsub",
@@ -277,6 +282,7 @@ if (toHref({ ...empty, browsePath: "inspirex://volumes" }) !== "/volumes") {
 if (appModule("generate") !== "generate") fail("generate 应属 AI 生图模块");
 if (appModule("collect") !== "collect") fail("collect 应属收藏模块");
 if (appModule("cloud") !== "cloud") fail("cloud 应属云盘模块");
+if (appModule("life") !== "life") fail("life 应属 LIFE 模块");
 if (appModule("subscribe") !== "subscribe") fail("subscribe 应属订阅配置");
 if (appModule("organize") !== "organize") fail("organize 应属整理");
 if (appModule("collect") !== "collect") fail("collect 应属收藏");

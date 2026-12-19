@@ -278,8 +278,13 @@ html.is-marquee * {
 }
 
 .nav-item:hover,
-.nav-item.active {
+.nav-item.active,
+.nav-item.is-drop {
   background: var(--surface-2);
+}
+
+.nav-item.is-drop {
+  box-shadow: inset 0 0 0 1px var(--ink);
 }
 
 .nav-row {
@@ -1182,8 +1187,23 @@ button.ai-tag-chip-off {
   opacity: 0.45;
 }
 
+.folder-layout-foot-actions {
+  flex-wrap: wrap;
+}
+
 .folder-layout-foot-actions select {
   max-width: 160px;
+}
+
+.folder-layout-add-name {
+  width: 132px;
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 13px;
 }
 
 .folder-layout-branch {
@@ -2453,4 +2473,87 @@ dd {
   font-size: 13px;
   color: var(--muted);
   font-family: "Avenir Next", "Segoe UI", sans-serif;
+}
+
+.mcp-enable {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.mcp-snippet {
+  width: 100%;
+  min-height: 168px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.mcp-tools {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 8px;
+}
+
+.mcp-tools li {
+  display: grid;
+  gap: 2px;
+}
+
+.mcp-tools code {
+  font-size: 13px;
+}
+
+.mcp-tools span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.life-create {
+  display: flex;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+
+.life-create input,
+.life-rename {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+}
+
+.life-folder-cover {
+  display: grid;
+  width: 100%;
+  aspect-ratio: 1;
+  overflow: hidden;
+  gap: 2px;
+  background: var(--surface-2);
+}
+
+.life-folder-cover.is-1 {
+  grid-template-columns: 1fr;
+}
+
+.life-folder-cover.is-2 {
+  grid-template-columns: 1fr 1fr;
+}
+
+.life-folder-cover.is-many {
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+}
+
+.life-folder-cover .thumb {
+  aspect-ratio: auto;
+  height: 100%;
+  min-height: 0;
+}
+
+.life-folder-cover .thumb-inner,
+.life-folder-cover .thumb-inner img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }

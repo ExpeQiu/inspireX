@@ -100,6 +100,11 @@ fn handle_request(state: Arc<AppState>, mut request: tiny_http::Request) {
         return;
     }
 
+    if path == "/mcp" || path == "/mcp/file" {
+        crate::mcp::handle_http(&state, request);
+        return;
+    }
+
     if path == "/health" && method == Method::Get {
         let body = r#"{"ok":true,"service":"inspirex-ingest"}"#;
         let _ = request.respond(cors_json(StatusCode(200), body));
@@ -826,7 +831,7 @@ fn cors_headers() -> Vec<Header> {
         .unwrap(),
         Header::from_bytes(
             &b"Access-Control-Allow-Methods"[..],
-            &b"GET, POST, OPTIONS"[..],
+            &b"GET, POST, DELETE, OPTIONS"[..],
         )
         .unwrap(),
         Header::from_bytes(&b"Access-Control-Allow-Private-Network"[..], &b"true"[..]).unwrap(),
@@ -868,7 +873,7 @@ fn read_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&body).map_err(|e| format!("json: {e}"))
 }
 
-fn allow_read_path(state: &AppState, path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn allow_read_path(state: &AppState, path: &Path) -> Result<PathBuf, String> {
     if let Ok(p) = ensure_readable(path) {
         return Ok(p);
     }

@@ -1,8 +1,8 @@
 /** 浏览器主界面子页面路径（localhost:1420/…）。 */
 
-export type Mode = "browse" | "library" | "subscribe" | "subscribed" | "created" | "collected" | "generate" | "settings" | "organize" | "collect" | "cloud";
+export type Mode = "browse" | "library" | "subscribe" | "subscribed" | "created" | "collected" | "generate" | "settings" | "organize" | "collect" | "cloud" | "life";
 export type BrowseKind = "volumes" | "local" | "hub";
-export type AppModule = "library" | "organize" | "generate" | "collect" | "cloud" | "subscribe" | "settings";
+export type AppModule = "library" | "organize" | "generate" | "collect" | "cloud" | "life" | "subscribe" | "settings";
 export const ORGANIZE_DIMS = ["主体", "来源", "媒体类型", "格式", "画幅", "形态", "色系"] as const;
 export type OrganizeDim = (typeof ORGANIZE_DIMS)[number];
 
@@ -43,16 +43,18 @@ export const PATHS = {
   generateCreated: "/generate/created",
   collect: "/collect",
   cloud: "/cloud",
+  life: "/life",
   settings: "/settings",
   organize: "/organize",
 } as const;
 
-/** browse / library / subscribed / created / collected / 文件夹都属素材管理。subscribe 是订阅配置；organize 是整理；generate 是 AI 生图；cloud 是云盘；collect 是收藏粘贴页；settings 独立。 */
+/** browse / library / subscribed / created / collected / 文件夹都属素材管理。subscribe 是订阅配置；organize 是整理；generate 是 AI 生图；cloud 是云盘；life 是相片合集；collect 是收藏粘贴页；settings 独立。 */
 export function appModule(mode: Mode): AppModule {
   if (mode === "generate") return "generate";
   if (mode === "settings") return "settings";
   if (mode === "organize") return "organize";
   if (mode === "cloud") return "cloud";
+  if (mode === "life") return "life";
   if (mode === "collect") return "collect";
   if (mode === "subscribe") return "subscribe";
   return "library";
@@ -115,6 +117,7 @@ export function toHref(state: RouteState): string {
   if (state.mode === "collected") return `${PATHS.collected}${queryOf(state)}`;
   if (state.mode === "collect") return `${PATHS.collect}${queryOf(state)}`;
   if (state.mode === "cloud") return `${PATHS.cloud}${queryOf(state)}`;
+  if (state.mode === "life") return PATHS.life;
   if (state.mode === "generate") {
     if (state.generateView === "prompt") {
       if (state.promptCategoryId) {
@@ -193,6 +196,9 @@ export function parseAppUrl(pathname: string, search: string): RouteState {
   }
   if (segs === PATHS.cloud) {
     return { ...base, mode: "cloud" };
+  }
+  if (segs === PATHS.life) {
+    return { ...base, mode: "life", browsePath: null };
   }
   const promptCatMatch = segs.match(/^\/generate\/prompt\/([^/]+)$/);
   if (promptCatMatch) {

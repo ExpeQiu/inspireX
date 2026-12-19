@@ -27,7 +27,7 @@ type ArchiveView = {
 };
 
 type Kind = "text" | "image" | "vision" | "video";
-type SettingsTab = "folders" | "models";
+type SettingsTab = "folders" | "models" | "mcp";
 type ArchiveKey = keyof ArchiveView;
 
 type Draft = {
@@ -116,6 +116,35 @@ function emptyArchives(): ArchiveView {
   return { thumb: "", subscribe: "", ai: "", collect: "", cloud: "" };
 }
 
+type McpToolInfo = { name: string; description: string };
+
+type McpView = {
+  enabled: boolean;
+  token: string;
+  endpoint: string;
+  configPath: string;
+  snippet: string;
+  tools: McpToolInfo[];
+};
+
+async function copyText(value: string) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "true");
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    if (!ok) throw new Error("复制失败");
+  }
+}
+
 export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
   const [tab, setTab] = useState<SettingsTab>("folders");
   const [view, setView] = useState<AiServicesView | null>(null);
@@ -128,6 +157,9 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [folderStatus, setFolderStatus] = useState("");
+  const [mcp, setMcp] = useState<McpView | null>(null);
+  const [mcpEnabled, setMcpEnabled] = useState(false);
+  const [mcpStatus, setMcpStatus] = useState("");
 
   const drafts: Record<Kind, Draft> = { text, image, vision, video };
   const setters: Record<Kind, (d: Draft) => void> = {
@@ -145,6 +177,16 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
       })
       .catch((e) => {
         if (!cancelled) setFolderStatus(String(e));
+      });
+    invoke<McpView>("get_mcp_settings")
+      .then((got) => {
+        if (cancelled) return;
+        setMcp(got);
+        setMcpEnabled(got.enabled);
+        console.info("[inspirex]", { event: "mcp_settings_load", enabled: got.enabled });
+      })
+      .catch((e) => {
+        if (!cancelled) setMcpStatus(String(e));
       });
     invoke<AiServicesView>("get_ai_settings")
       .then((got) => {
@@ -210,6 +252,48 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
     }
   };
 
+  const saveMcp = async () => {
+    setBusy(true);
+    setMcpStatus("保存中…");
+    try {
+      const got = await invoke<McpView>("set_mcp_settings", { enabled: mcpEnabled });
+      setMcp(got);
+      setMcpEnabled(got.enabled);
+      setMcpStatus(got.enabled ? "已开启。其他智能体现在可以连接。" : "已关闭。");
+      console.info("[inspirex]", { event: "mcp_settings_save", enabled: got.enabled });
+      onSaved?.();
+    } catch (e) {
+      setMcpStatus(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rotateMcp = async () => {
+    setBusy(true);
+    setMcpStatus("轮换中…");
+    try {
+      const got = await invoke<McpView>("set_mcp_settings", { rotateToken: true });
+      setMcp(got);
+      setMcpEnabled(got.enabled);
+      setMcpStatus("已轮换。旧 Token 立即失效，请把新接入配置贴回智能体。");
+      console.info("[inspirex]", { event: "mcp_token_rotate", enabled: got.enabled });
+    } catch (e) {
+      setMcpStatus(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyMcp = async (label: string, value: string) => {
+    try {
+      await copyText(value);
+      setMcpStatus(`已复制${label}`);
+    } catch (e) {
+      setMcpStatus(String(e));
+    }
+  };
+
   const saveFolders = async () => {
     setBusy(true);
     setFolderStatus("保存中…");
@@ -253,6 +337,15 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
         >
           模型配置
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "mcp"}
+          className={tab === "mcp" ? "settings-tab active" : "settings-tab"}
+          onClick={() => setTab("mcp")}
+        >
+          对外接口
+        </button>
       </div>
 
       {tab === "folders" ? (
@@ -287,7 +380,7 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
             {folderStatus ? <span className="settings-status">{folderStatus}</span> : null}
           </div>
         </div>
-      ) : (
+      ) : tab === "models" ? (
         <div className="settings-grid">
           <p className="hint">每个能力单独绑定服务商和模型。MiniMax、OpenAI 兼容或本地 mock 都可以。</p>
           {KINDS.map((k) => {
@@ -351,6 +444,85 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
             {status ? <span className="settings-status">{status}</span> : null}
           </div>
           {view?.configPath ? <p className="hint">配置文件：{view.configPath}</p> : null}
+        </div>
+      ) : (
+        <div className="settings-grid">
+          <p className="hint">
+            其他智能体通过本机 MCP 查找相片、下载，以及收藏一条链接。只监听 127.0.0.1，应用需保持运行。
+          </p>
+          <div className="form-card settings-card">
+            <h3>连接</h3>
+            <label className="tag-label mcp-enable">
+              <input
+                type="checkbox"
+                checked={mcpEnabled}
+                onChange={(e) => setMcpEnabled(e.target.checked)}
+              />
+              启用 MCP
+            </label>
+            <label className="tag-label">
+              地址
+              <span className="archive-path">
+                <input readOnly value={mcp?.endpoint ?? ""} />
+                <button
+                  type="button"
+                  disabled={!mcp?.endpoint}
+                  onClick={() => void copyMcp("地址", mcp?.endpoint ?? "")}
+                >
+                  复制
+                </button>
+              </span>
+            </label>
+            <label className="tag-label">
+              Token
+              <span className="archive-path">
+                <input readOnly value={mcp?.token ?? ""} />
+                <button
+                  type="button"
+                  disabled={!mcp?.token}
+                  onClick={() => void copyMcp("Token", mcp?.token ?? "")}
+                >
+                  复制
+                </button>
+                <button type="button" disabled={busy || !mcp} onClick={() => void rotateMcp()}>
+                  轮换
+                </button>
+              </span>
+            </label>
+            <p className="hint">轮换后旧 Token 立即失效。未启用时，即使 Token 正确也会被拒绝。</p>
+          </div>
+          <div className="form-card settings-card">
+            <h3>接入配置</h3>
+            <p className="hint">贴到 Cursor 的 MCP 配置。请求头里的 Token 与上面一致。</p>
+            <textarea className="mcp-snippet" readOnly value={mcp?.snippet ?? ""} />
+            <div className="form-actions">
+              <button
+                type="button"
+                disabled={!mcp?.snippet}
+                onClick={() => void copyMcp("接入配置", mcp?.snippet ?? "")}
+              >
+                复制接入配置
+              </button>
+            </div>
+          </div>
+          <div className="form-card settings-card">
+            <h3>开放工具</h3>
+            <ul className="mcp-tools">
+              {(mcp?.tools ?? []).map((tool) => (
+                <li key={tool.name}>
+                  <code>{tool.name}</code>
+                  <span>{tool.description}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="form-actions">
+            <button type="button" className="primary" disabled={busy || !mcp} onClick={() => void saveMcp()}>
+              {busy ? "保存中…" : "保存"}
+            </button>
+            {mcpStatus ? <span className="settings-status">{mcpStatus}</span> : null}
+          </div>
+          {mcp?.configPath ? <p className="hint">配置文件：{mcp.configPath}</p> : null}
         </div>
       )}
 

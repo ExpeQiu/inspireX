@@ -1,5 +1,6 @@
 use crate::aisettings::{self, AiEndpoint, AiServices};
 use crate::archives::{self, ArchivePaths};
+use crate::mcp::McpState;
 use crate::clip::ClipService;
 use crate::db::{self, DbResult};
 use crate::models::{DeleteAssetResult, Folder, ImportResult, LibraryInfo};
@@ -74,6 +75,7 @@ pub struct AppState {
     pub ai: RwLock<AiServices>,
     pub ai_config_path: PathBuf,
     pub subscribe_poll_min: i64,
+    pub mcp: RwLock<McpState>,
 }
 
 impl AppState {
@@ -109,6 +111,7 @@ impl AppState {
         let thumb_root = crate::thumb::resolve_thumb_root(&library_path);
         let classify_root = crate::classify::resolve_classify_root(&library_path);
         let archives = RwLock::new(archives::load(&classify_root));
+        let mcp = RwLock::new(McpState::open_default());
         Self {
             library_path,
             classify_root,
@@ -122,6 +125,7 @@ impl AppState {
             ai,
             ai_config_path,
             subscribe_poll_min,
+            mcp,
         }
     }
 
@@ -151,6 +155,7 @@ impl AppState {
             ai: RwLock::new(AiServices::mock_all()),
             ai_config_path: library_path.join("ai-services.json"),
             subscribe_poll_min: 360,
+            mcp: RwLock::new(McpState::for_test(library_path.join("mcp.json"))),
         }
     }
 
@@ -666,8 +671,7 @@ fn import_one(
         None => "pending",
         Some(embed_source) => match state.clip.embed_image(embed_source) {
             Ok(emb) => {
-                let json = serde_json::to_string(&emb.vector).map_err(|e| e.to_string())?;
-                db::upsert_embedding(conn, &id, emb.vector.len(), &json, &emb.model, now)
+                db::upsert_embedding(conn, &id, &emb.vector, &emb.model, now)
                     .map_err(|e| e.to_string())?;
                 if state.ai_mock_mode {
                     "mock"

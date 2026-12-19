@@ -397,6 +397,14 @@ struct CreatePromptCategoryArgs {
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
+struct LifeNameArgs {
+    name: String,
+    collection_id: String,
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 struct PromptCategoryIdArgs {
     category_id: String,
 }
@@ -697,7 +705,9 @@ pub fn search_assets(state: &AppState, query: SearchQuery) -> Result<Vec<Asset>,
     if query.use_clip && !text.is_empty() {
         let emb = state.clip.embed_text(text)?;
         let qvec = emb.vector;
-        let embeddings = db::list_embeddings(&conn).map_err(|e| e.to_string())?;
+        let embeddings = db::clip_candidate_embeddings(&conn, text, db::CLIP_CANDIDATE_CAP)
+            .map_err(|e| e.to_string())?;
+        let candidates = embeddings.len();
         let mut scored: Vec<(String, f32)> = embeddings
             .into_iter()
             .filter(|(_, v)| v.len() == qvec.len())
@@ -708,8 +718,9 @@ pub fn search_assets(state: &AppState, query: SearchQuery) -> Result<Vec<Asset>,
         let ids: Vec<String> = scored.into_iter().map(|(id, _)| id).collect();
         log::info!(
             target: "inspirex",
-            "search_clip model={} hits={}",
+            "search_clip model={} candidates={} hits={}",
             emb.model,
+            candidates,
             ids.len()
         );
         return db::get_assets_by_ids(&conn, &ids).map_err(|e| e.to_string());
@@ -1691,6 +1702,11 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
             json_ok(sync_vprompt_prompts(state, a.root.or(a.path))?)
         }
         "get_ai_settings" => json_ok(get_ai_settings(state)),
+        "get_mcp_settings" => json_ok(crate::mcp::view(state)),
+        "set_mcp_settings" => {
+            let a: crate::mcp::McpPatch = parse(&args)?;
+            json_ok(crate::mcp::apply(state, a)?)
+        }
         "list_collects" => {
             let a: LimitArgs = parse(&args)?;
             json_ok(crate::collect::list_collects(state, a.limit)?)
@@ -1703,6 +1719,36 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         "archive_to_cloud" => {
             let a: CopyHubArgs = parse(&args)?;
             json_ok(crate::cloud::archive_to_cloud(a.paths)?)
+        }
+        "life_snapshot" => json_ok(crate::life::snapshot(state)?),
+        "life_add" => {
+            let a: CopyHubArgs = parse(&args)?;
+            json_ok(crate::life::add_paths(state, &a.paths)?)
+        }
+        "life_create_collection" => {
+            let a: LifeNameArgs = parse(&args)?;
+            json_ok(crate::life::create_collection(state, &a.name)?)
+        }
+        "life_rename_collection" => {
+            let a: LifeNameArgs = parse(&args)?;
+            json_ok(crate::life::rename_collection(state, &a.collection_id, &a.name)?)
+        }
+        "life_delete_collection" => {
+            let a: LifeNameArgs = parse(&args)?;
+            crate::life::delete_collection(state, &a.collection_id)?;
+            json_ok(true)
+        }
+        "life_assign" => {
+            let a: LifeNameArgs = parse(&args)?;
+            json_ok(crate::life::assign(state, &a.collection_id, &a.paths)?)
+        }
+        "life_unassign" => {
+            let a: LifeNameArgs = parse(&args)?;
+            json_ok(crate::life::unassign(state, &a.collection_id, &a.paths)?)
+        }
+        "life_remove" => {
+            let a: CopyHubArgs = parse(&args)?;
+            json_ok(crate::life::remove_paths(state, &a.paths)?)
         }
         "set_ai_settings" => {
             let a: crate::aisettings::AiServicesPatch = parse(&args)?;

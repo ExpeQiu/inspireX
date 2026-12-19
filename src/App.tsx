@@ -60,6 +60,7 @@ import {
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { CloudView } from "./views/CloudView";
+import { LifeView, type LifeCollection, type LifeItem } from "./views/LifeView";
 import {
   CollectView,
   collectCardCopy,
@@ -282,6 +283,8 @@ type CloudArchiveResult = {
   errors: string[];
   runId: string;
 };
+type LifeSnapshot = { collections: LifeCollection[]; items: LifeItem[] };
+type LifeAddResult = { added: number; already: number; skipped: number };
 
 type OrganizeResult = {
   runId: string;
@@ -792,6 +795,9 @@ function FolderLayoutDialog({
   const [nameDraft, setNameDraft] = useState("");
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergeTarget, setMergeTarget] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [addName, setAddName] = useState("");
+  const [addParent, setAddParent] = useState("");
   const [picked, setPicked] = useState<string[]>([]);
   const anchorRef = useRef("");
   const [swipeId, setSwipeId] = useState("");
@@ -861,6 +867,54 @@ function FolderLayoutDialog({
       await onChanged();
     } catch (err) {
       setError(`修改「${folder.name}」失败：${err}`);
+    } finally {
+      setBusyId("");
+    }
+  };
+  const addParents = ordered.filter((candidate) => layoutDraftDepth(draft, candidate.id) + 1 <= 2);
+  const openAdd = () => {
+    const only = picked.length === 1 ? ordered.find((item) => item.id === picked[0]) : undefined;
+    const parentOk = !!only && layoutDraftDepth(draft, only.id) + 1 <= 2;
+    setAddParent(parentOk && only ? only.id : "");
+    setAddName("");
+    setAdding(true);
+    setEditingId("");
+    setMergeOpen(false);
+    setError("");
+  };
+  const commitAdd = async () => {
+    const name = addName.trim();
+    if (!name) {
+      setError("先填写分类名称。");
+      return;
+    }
+    if (ordered.some((item) => item.name === name)) {
+      setError(`已有分类「${name}」。`);
+      return;
+    }
+    const parentId = addParent || null;
+    if (parentId && (layoutDraftDepth(draft, parentId) + 1 > 2 || !draft[parentId])) {
+      setError("这个上级不能再往下挂，最多三级。");
+      return;
+    }
+    setBusyId("add");
+    setError("");
+    try {
+      const created = await invoke<Folder>("create_folder", { name });
+      writeHiddenSubjectFolders(readHiddenSubjectFolders().filter((item) => item !== created.name));
+      setCatalog((current) => [...current, created]);
+      setDraft((current) => ({
+        ...current,
+        [created.id]: { parentId, showInLibrary: true },
+      }));
+      setAdding(false);
+      setAddName("");
+      setAddParent("");
+      setPicked([created.id]);
+      anchorRef.current = created.id;
+      await onChanged();
+    } catch (err) {
+      setError(`新增「${name}」失败：${err}`);
     } finally {
       setBusyId("");
     }
@@ -1034,7 +1088,7 @@ function FolderLayoutDialog({
           </button>
         </header>
         <p className="source-folders-lead">
-          选上级后挂到对应分类下面，不选就是一级。最多三级。点一行单选，按住 Shift 或 ⌘ 可多选，再用底部的修改、删除、合并。向右滑动可删除这一条。勾选「素材库」的才会出现在素材库侧栏。图片仍留在原分类里。
+          点底部「新增」加一条。选上级后挂到对应分类下面，不选就是一级。最多三级。点一行单选，按住 Shift 或 ⌘ 可多选，再用底部的修改、删除、合并。向右滑动可删除这一条。勾选「素材库」的才会出现在素材库侧栏。图片仍留在原分类里。
         </p>
         <ul className="source-folders-list folder-layout-list">
           {ordered.length === 0 ? <li className="source-folders-empty">还没有分类。</li> : null}
@@ -1110,7 +1164,36 @@ function FolderLayoutDialog({
         {error ? <p className="folder-layout-error">{error}</p> : null}
         <footer className="source-folders-foot">
           <div className="folder-layout-foot-actions">
-            {editingId ? (
+            {adding ? (
+              <>
+                <input
+                  className="folder-layout-add-name"
+                  aria-label="新分类名称"
+                  placeholder="分类名称"
+                  value={addName}
+                  autoFocus
+                  onChange={(event) => setAddName(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void commitAdd();
+                    if (event.key === "Escape") setAdding(false);
+                  }}
+                />
+                <select aria-label="新分类的上级" value={addParent} onChange={(event) => setAddParent(event.target.value)}>
+                  <option value="">无上级</option>
+                  {addParents.map((parent) => (
+                    <option key={parent.id} value={parent.id}>
+                      {parent.name}
+                    </option>
+                  ))}
+                </select>
+                <button type="button" disabled={!!busyId || !addName.trim()} onClick={() => void commitAdd()}>
+                  创建
+                </button>
+                <button type="button" onClick={() => setAdding(false)}>
+                  取消新增
+                </button>
+              </>
+            ) : editingId ? (
               <>
                 <button
                   type="button"
@@ -1150,6 +1233,9 @@ function FolderLayoutDialog({
               </>
             ) : (
               <>
+                <button type="button" disabled={!!busyId} onClick={openAdd}>
+                  新增
+                </button>
                 <button
                   type="button"
                   disabled={picked.length !== 1 || !!busyId}
@@ -1930,12 +2016,14 @@ export default function App() {
   const toggleSubjectFold = (label: string) =>
     setSubjectFolded((current) => ({ ...current, [label]: !current[label] }));
   const [lastNavModule, setLastNavModule] = useState<
-    "library" | "generate" | "collect" | "cloud" | "subscribe"
+    "library" | "generate" | "collect" | "cloud" | "life" | "subscribe"
   >(
     appModule(boot.mode) === "generate"
       ? "generate"
       : appModule(boot.mode) === "cloud"
         ? "cloud"
+        : appModule(boot.mode) === "life"
+          ? "life"
         : appModule(boot.mode) === "collect"
           ? "collect"
           : appModule(boot.mode) === "subscribe"
@@ -1964,6 +2052,7 @@ export default function App() {
   const [organizeBucket, setOrganizeBucket] = useState<string | null>(
     boot.mode === "organize" ? boot.organizeBucket ?? null : null,
   );
+  const [subjectDrop, setSubjectDrop] = useState("");
   const [organizeInbox, setOrganizeInbox] = useState(
     boot.mode !== "organize" || boot.organizeInbox !== false,
   );
@@ -1975,6 +2064,7 @@ export default function App() {
   const [folderLayout, setFolderLayout] = useState<Record<string, FolderLayoutEntry>>(readFolderLayout);
   const [folderLayoutOpen, setFolderLayoutOpen] = useState(false);
   const libAnchorRef = useRef<string | null>(null);
+  const skipSubjectNavClick = useRef(false);
   const [photosPerson, setPhotosPerson] = useState<string | null>(null);
   const [photosPlace, setPhotosPlace] = useState<string | null>(null);
   const [photosTaxonomy, setPhotosTaxonomy] = useState<PhotosTaxonomy | null>(null);
@@ -2029,6 +2119,12 @@ export default function App() {
   const [localRoots, setLocalRoots] = useState<PinnedFolder[]>([]);
   const [hubRoot, setHubRoot] = useState("");
   const [cloudPath, setCloudPath] = useState("");
+  const [lifeCollections, setLifeCollections] = useState<LifeCollection[]>([]);
+  const [lifeItems, setLifeItems] = useState<LifeItem[]>([]);
+  const [lifeAlbum, setLifeAlbum] = useState("all");
+  const [lifeReady, setLifeReady] = useState(false);
+  const [lifeDropId, setLifeDropId] = useState("");
+  const [lifeQuery, setLifeQuery] = useState("");
   const [hubSuggestions, setHubSuggestions] = useState<HubSuggestion[]>([]);
   const [browsePath, setBrowsePath] = useState<string | null>(boot.browsePath);
   const [listing, setListing] = useState<ExternalListing | null>(null);
@@ -2355,6 +2451,8 @@ export default function App() {
       setLastNavModule("collect");
     } else if (mode === "cloud") {
       setLastNavModule("cloud");
+    } else if (mode === "life") {
+      setLastNavModule("life");
     } else if (mode === "subscribe") {
       setLastNavModule("subscribe");
     }
@@ -3043,6 +3141,202 @@ export default function App() {
     },
     [browsePath, mode, refreshCloud],
   );
+
+  const refreshLife = useCallback(async () => {
+    const snap = await invoke<LifeSnapshot>("life_snapshot");
+    setLifeCollections(snap.collections);
+    setLifeItems(snap.items);
+    setLifeReady(true);
+  }, []);
+
+  const selectedMediaPaths = useCallback(async () => {
+    const paths = [...browseSelected];
+    for (const id of libSelected) {
+      paths.push(await invoke<string>("get_asset_abs_path", { assetId: id }));
+    }
+    return [...new Set(paths.map((path) => path.trim()).filter(Boolean))];
+  }, [browseSelected, libSelected]);
+
+  const openLife = useCallback(() => {
+    setMode("life");
+    setLifeAlbum("all");
+    setViewFolderId(null);
+    setSelected(null);
+    setPicked(null);
+    setPickedGen(null);
+    setTagFilter(null);
+    setColorFilter(null);
+    setBrowsePath(null);
+  }, []);
+
+  const addToLife = useCallback(async () => {
+    setBusy(true);
+    try {
+      const paths = await selectedMediaPaths();
+      if (paths.length === 0) {
+        setStatus("请先勾选相片");
+        return;
+      }
+      const result = await invoke<LifeAddResult>("life_add", { paths });
+      console.info("[inspirex]", { event: "life_add", ...result });
+      await refreshLife();
+      const parts = [`加入 LIFE ${result.added} 张`];
+      if (result.already) parts.push(`已在 LIFE ${result.already}`);
+      if (result.skipped) parts.push(`跳过 ${result.skipped}`);
+      setStatus(parts.join("，"));
+      if (result.added + result.already > 0 && mode !== "life") openLife();
+    } catch (e) {
+      setStatus(`加入 LIFE 失败: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [mode, openLife, refreshLife, selectedMediaPaths]);
+
+  const createLifeCollection = useCallback(
+    async (name: string) => {
+      setBusy(true);
+      try {
+        const created = await invoke<LifeCollection>("life_create_collection", { name });
+        console.info("[inspirex]", { event: "life_create_collection", id: created.id, name: created.name });
+        await refreshLife();
+        setLifeAlbum(created.id);
+        setStatus(`已创建合集「${created.name}」`);
+      } catch (e) {
+        setStatus(`创建合集失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshLife],
+  );
+
+  const renameLifeCollection = useCallback(
+    async (id: string, name: string) => {
+      setBusy(true);
+      try {
+        const renamed = await invoke<LifeCollection>("life_rename_collection", {
+          collectionId: id,
+          name,
+        });
+        await refreshLife();
+        setStatus(`合集已改名为「${renamed.name}」`);
+      } catch (e) {
+        setStatus(`改名失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshLife],
+  );
+
+  const deleteLifeCollection = useCallback(
+    async (id: string) => {
+      const name = lifeCollections.find((collection) => collection.id === id)?.name ?? "合集";
+      setBusy(true);
+      try {
+        await invoke("life_delete_collection", { collectionId: id });
+        console.info("[inspirex]", { event: "life_delete_collection", id });
+        if (lifeAlbum === id) setLifeAlbum("all");
+        await refreshLife();
+        setStatus(`已删除合集「${name}」，相片仍在 LIFE`);
+      } catch (e) {
+        setStatus(`删除合集失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [lifeAlbum, lifeCollections, refreshLife],
+  );
+
+  const assignLife = useCallback(
+    async (collectionId: string, explicitPaths?: string[]) => {
+      const name = lifeCollections.find((collection) => collection.id === collectionId)?.name ?? "合集";
+      setBusy(true);
+      try {
+        const paths = explicitPaths
+          ? [...new Set(explicitPaths.map((path) => path.trim()).filter(Boolean))]
+          : await selectedMediaPaths();
+        if (paths.length === 0) {
+          setStatus("请先勾选相片");
+          return;
+        }
+        const result = await invoke<LifeAddResult>("life_assign", { collectionId, paths });
+        console.info("[inspirex]", { event: "life_assign", collectionId, ...result });
+        await refreshLife();
+        setLifeAlbum(collectionId);
+        if (explicitPaths) {
+          setBrowseSelected(new Set());
+          setLibSelected(new Set());
+        }
+        const parts = [`已归入「${name}」 ${result.added} 张`];
+        if (result.already) parts.push(`已在其中 ${result.already}`);
+        if (result.skipped) parts.push(`跳过 ${result.skipped}`);
+        setStatus(parts.join("，"));
+      } catch (e) {
+        setStatus(`归入合集失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [lifeCollections, refreshLife, selectedMediaPaths],
+  );
+
+  const beginLifeDrag = (event: ReactDragEvent, path: string) => {
+    const paths = browseSelected.has(path) ? [...browseSelected] : [path];
+    event.dataTransfer.setData("text/plain", `inspirex-life:${JSON.stringify({ paths })}`);
+    event.dataTransfer.effectAllowed = "copy";
+    console.info("[inspirex]", { event: "life_drag_start", paths: paths.length });
+  };
+
+  const dropOnLifeCollection = (id: string, raw: string) => {
+    setLifeDropId("");
+    if (!raw.startsWith("inspirex-life:")) return;
+    let paths: string[] = [];
+    try {
+      const parsed = JSON.parse(raw.slice("inspirex-life:".length)) as { paths?: unknown };
+      paths = Array.isArray(parsed.paths)
+        ? parsed.paths.filter((path): path is string => typeof path === "string" && path.length > 0)
+        : [];
+    } catch {
+      paths = [];
+    }
+    void assignLife(id, paths);
+  };
+
+  const unassignLife = useCallback(async () => {
+    if (lifeAlbum === "all" || lifeAlbum === "inbox") return;
+    const name = lifeCollections.find((collection) => collection.id === lifeAlbum)?.name ?? "合集";
+    setBusy(true);
+    try {
+      const paths = await selectedMediaPaths();
+      const removed = await invoke<number>("life_unassign", { collectionId: lifeAlbum, paths });
+      await refreshLife();
+      setBrowseSelected(new Set());
+      setLibSelected(new Set());
+      setStatus(`已从「${name}」移出 ${removed} 张`);
+    } catch (e) {
+      setStatus(`移出合集失败: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [lifeAlbum, lifeCollections, refreshLife, selectedMediaPaths]);
+
+  const removeFromLife = useCallback(async () => {
+    setBusy(true);
+    try {
+      const paths = await selectedMediaPaths();
+      const removed = await invoke<number>("life_remove", { paths });
+      console.info("[inspirex]", { event: "life_remove", removed });
+      await refreshLife();
+      setBrowseSelected(new Set());
+      setLibSelected(new Set());
+      setStatus(`已移出 LIFE ${removed} 张`);
+    } catch (e) {
+      setStatus(`移出 LIFE 失败: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [refreshLife, selectedMediaPaths]);
 
   const applyFinderTagToSelection = useCallback(
     async (tag: FinderTag, remove = false) => {
@@ -3767,6 +4061,13 @@ export default function App() {
       refreshCloud(browsePath).catch((e) => setStatus(String(e)));
       return;
     }
+    if (mode === "life") {
+      refreshLife().catch((e) => {
+        setLifeReady(true);
+        setStatus(String(e));
+      });
+      return;
+    }
     if (mode === "settings" || mode === "organize") return;
     if (mode === "created" || (mode === "generate" && generateView === "created")) {
       refreshCreatedResults().catch((e) => setStatus(String(e)));
@@ -3785,7 +4086,7 @@ export default function App() {
     }
     refreshBrowse(browsePath).catch((e) => setStatus(String(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅随导航/筛选变化加载，避免死循环
-  }, [mode, generateView, folderId, tagFilter, colorFilter, photosPerson, photosPlace, browsePath, browseKind, sourceFilterId, genFilterId, viewFolderId, refreshCollect, refreshCollectedShelf, refreshCloud, linkedFolderFilter]);
+  }, [mode, generateView, folderId, tagFilter, colorFilter, photosPerson, photosPlace, browsePath, browseKind, sourceFilterId, genFilterId, viewFolderId, refreshCollect, refreshCollectedShelf, refreshCloud, refreshLife, linkedFolderFilter]);
 
   useEffect(() => {
     if (mode !== "subscribe" && mode !== "subscribed") return;
@@ -4333,6 +4634,13 @@ export default function App() {
   };
 
   const onSearch = async () => {
+    if (mode === "life") {
+      const q = query.trim().toLowerCase();
+      setLifeQuery(q);
+      const n = lifeItems.filter((item) => !q || item.name.toLowerCase().includes(q)).length;
+      setStatus(q ? `LIFE 筛选「${query.trim()}」· ${n} 张` : `LIFE · ${lifeItems.length} 张`);
+      return;
+    }
     if (mode === "browse" || mode === "cloud") {
       const q = query.trim().toLowerCase();
       if (!q) {
@@ -5463,6 +5771,19 @@ export default function App() {
       const n = (listing?.media.length ?? 0) + (listing?.folders.length ?? 0);
       return `云盘 · ${n} 项 · ${cloudPath || "…"} · 同步在百度网盘客户端配置`;
     }
+    if (mode === "life") {
+      const album =
+        lifeAlbum === "inbox"
+          ? "未归类"
+          : lifeCollections.find((collection) => collection.id === lifeAlbum)?.name;
+      const n =
+        lifeAlbum === "all"
+          ? lifeItems.length
+          : lifeAlbum === "inbox"
+            ? lifeItems.filter((item) => item.collectionIds.length === 0).length
+            : lifeItems.filter((item) => item.collectionIds.includes(lifeAlbum)).length;
+      return `LIFE${album ? ` · ${album}` : ""} · ${n} 张 · ${lifeCollections.length} 个合集`;
+    }
     if (mode === "collect") {
       const src = collectGroups.find((g) => g.key === collectSource);
       const scope = src ? ` · ${src.label}` : "";
@@ -5587,6 +5908,9 @@ export default function App() {
     pathRuleTags,
     libraryRoot,
     cloudPath,
+    lifeAlbum,
+    lifeCollections,
+    lifeItems,
     listing?.media.length,
     listing?.folders.length,
     libraryHidden,
@@ -5618,6 +5942,8 @@ export default function App() {
           ? "collect"
           : currentModule === "cloud"
             ? "cloud"
+            : currentModule === "life"
+              ? "life"
             : currentModule === "subscribe"
             ? "subscribe"
             : currentModule === "organize"
@@ -5777,6 +6103,27 @@ export default function App() {
     });
   };
 
+  const goLifeModule = (e: MouseEvent<HTMLAnchorElement>) => {
+    spaNav(e, () => {
+      if (mode === "life") return;
+      console.info("[inspirex]", { event: "module_switch", module: "life" });
+      setMode("life");
+      setLifeAlbum("all");
+      setLifeQuery("");
+      setQuery("");
+      setBrowsePath(null);
+      setViewFolderId(null);
+      setSelected(null);
+      setPicked(null);
+      setPickedGen(null);
+      setTagFilter(null);
+      setColorFilter(null);
+      setBrowseSelected(new Set());
+      setLibSelected(new Set());
+      setStatus("");
+    });
+  };
+
   const goCollectModule = (e: MouseEvent<HTMLAnchorElement>) => {
     spaNav(e, () => {
       if (mode === "collect") return;
@@ -5837,6 +6184,73 @@ export default function App() {
     organizeInbox || showingAiSubject
       ? [...boardAssets.map((a) => a.id), ...boardLinked.map((item) => `path:${item.path}`)]
       : [...new Set(ruleBoard.boards.flatMap((group) => group.cards.map((card) => card.key)))];
+  const beginSubjectDrag = (event: React.DragEvent, kind: "asset" | "path", id: string) => {
+    const inSelection = kind === "asset" ? libSelected.has(id) : browseSelected.has(id);
+    const assetIds = inSelection ? [...libSelected] : kind === "asset" ? [id] : [];
+    const paths = inSelection ? [...browseSelected] : kind === "path" ? [id] : [];
+    const payload = JSON.stringify({ assetIds, paths });
+    event.dataTransfer.setData("text/plain", `inspirex-mark:${payload}`);
+    event.dataTransfer.effectAllowed = "copy";
+    console.info("[inspirex]", {
+      event: "subject_drag_start",
+      kind,
+      assets: assetIds.length,
+      paths: paths.length,
+    });
+  };
+  const markDroppedOnSubject = async (label: string, raw: string) => {
+    const body = raw.startsWith("inspirex-mark:") ? raw.slice("inspirex-mark:".length) : "";
+    let assetIds: string[] = [];
+    let paths: string[] = [];
+    try {
+      const parsed = JSON.parse(body) as { assetIds?: unknown; paths?: unknown };
+      assetIds = Array.isArray(parsed.assetIds) ? parsed.assetIds.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
+      paths = Array.isArray(parsed.paths) ? parsed.paths.filter((path): path is string => typeof path === "string" && path.length > 0) : [];
+    } catch {
+      assetIds = [];
+      paths = [];
+    }
+    if (assetIds.length + paths.length === 0) {
+      setStatus("请先勾选图片，再拖到主体分类上");
+      return;
+    }
+    setBusy(true);
+    setStatus(`正在标记到「${label}」…`);
+    try {
+      let folder =
+        folders.find((item) => item.name === label && !item.parentId) ?? folders.find((item) => item.name === label);
+      if (!folder) {
+        folder = await invoke<Folder>("create_folder", { name: label });
+        writeHiddenSubjectFolders(readHiddenSubjectFolders().filter((name) => name !== folder!.name));
+      }
+      await invoke<number>("add_to_folder", {
+        folderId: folder.id,
+        assetIds: assetIds.length ? assetIds : undefined,
+        paths: paths.length ? paths : undefined,
+      });
+      const tag = `${AI_TAG_PREFIX}${label}`;
+      for (const id of assetIds) {
+        const asset = assets.find((item) => item.id === id);
+        if (!asset || asset.tags.includes(tag)) continue;
+        await invoke("set_asset_tags", { assetId: id, tags: [...asset.tags, tag] });
+      }
+      console.info("[inspirex]", {
+        event: "subject_mark",
+        label,
+        folder_id: folder.id,
+        assets: assetIds.length,
+        paths: paths.length,
+      });
+      setLibSelected(new Set());
+      setBrowseSelected(new Set());
+      setStatus(`已把 ${assetIds.length + paths.length} 张标记为「${label}」（不移动原文件）`);
+      await applyOrganizeList();
+    } catch (err) {
+      setStatus(`标记到「${label}」失败：${err}`);
+    } finally {
+      setBusy(false);
+    }
+  };
   const selectOrganizeBucket = (dim: OrganizeDim, bucket: string | null) => {
     if (dim === "主体") {
       const groups = bucket ? aiSubjects.filter((group) => group.label === bucket) : aiSubjects;
@@ -6151,14 +6565,51 @@ export default function App() {
                   type="button"
                   className={`nav-item${row.depth || row.hasChildren ? " nav-item-tree" : ""} ${
                     !organizeInbox && organizeDim === group.dim && organizeBucket === row.label ? "active" : ""
-                  }`}
+                  }${group.dim === "主体" && subjectDrop === row.label ? " is-drop" : ""}`}
                   style={row.depth ? { paddingLeft: 12 + row.depth * 14 } : undefined}
+                  title={group.dim === "主体" ? `把已勾选的图片拖到这里，标记为「${row.label}」` : undefined}
                   onClick={() => {
+                    if (group.dim === "主体" && skipSubjectNavClick.current) {
+                      skipSubjectNavClick.current = false;
+                      return;
+                    }
                     setOrganizeInbox(false);
                     setOrganizeDim(group.dim);
                     setOrganizeBucket(row.label);
                     selectOrganizeBucket(group.dim, row.label);
                   }}
+                  onDragOver={
+                    group.dim === "主体"
+                      ? (event) => {
+                          if (![...event.dataTransfer.types].includes("text/plain")) return;
+                          event.preventDefault();
+                          event.dataTransfer.dropEffect = "copy";
+                          setSubjectDrop(row.label);
+                        }
+                      : undefined
+                  }
+                  onDragLeave={
+                    group.dim === "主体"
+                      ? (event) => {
+                          const next = event.relatedTarget;
+                          if (next instanceof Node && event.currentTarget.contains(next)) return;
+                          setSubjectDrop((current) => (current === row.label ? "" : current));
+                        }
+                      : undefined
+                  }
+                  onDrop={
+                    group.dim === "主体"
+                      ? (event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setSubjectDrop("");
+                          const raw = event.dataTransfer.getData("text/plain");
+                          if (!raw.startsWith("inspirex-mark:")) return;
+                          skipSubjectNavClick.current = true;
+                          void markDroppedOnSubject(row.label, raw);
+                        }
+                      : undefined
+                  }
                 >
                   {row.hasChildren ? (
                     <span
@@ -6788,6 +7239,38 @@ export default function App() {
             }}
             onPickMedia={setPicked}
           />
+        ) : sidebarModule === "life" ? (
+          <LifeView
+            slot="sidebar"
+            collections={lifeCollections}
+            items={lifeItems}
+            album={lifeAlbum}
+            ready={lifeReady}
+            busy={busy}
+            pickedPath={picked?.path ?? null}
+            selectedPaths={browseSelected}
+            onAlbum={setLifeAlbum}
+            onCreate={(name) => void createLifeCollection(name)}
+            onRename={(id, name) => void renameLifeCollection(id, name)}
+            onDelete={(id) => void deleteLifeCollection(id)}
+            onAssign={(id) => void assignLife(id)}
+            onPick={(item) => {
+              setSelected(null);
+              setPicked(item);
+            }}
+            onToggle={(path) => {
+              setBrowseSelected((prev) => {
+                const next = new Set(prev);
+                if (next.has(path)) next.delete(path);
+                else next.add(path);
+                return next;
+              });
+            }}
+            dropCollectionId={lifeDropId}
+            onCollectionDragOver={setLifeDropId}
+            onCollectionDragLeave={(id) => setLifeDropId((current) => (current === id ? "" : current))}
+            onCollectionDrop={dropOnLifeCollection}
+          />
         ) : sidebarModule === "collect" ? (
           <CollectView
             slot="sidebar"
@@ -6897,6 +7380,13 @@ export default function App() {
               onClick={goCloudModule}
             >
               云盘
+            </a>
+            <a
+              className={`module-tab ${currentModule === "life" ? "active" : ""}`}
+              href={PATHS.life}
+              onClick={goLifeModule}
+            >
+              LIFE
             </a>
           </nav>
           {viewFolderId ? (
@@ -7027,6 +7517,23 @@ export default function App() {
               >
                 刷新
               </button>
+            </div>
+          ) : mode === "life" ? (
+            <div className="search-row search-row-actions">
+              <MediaSearch
+                query={query}
+                onQuery={setQuery}
+                onSubmit={() => void onSearch()}
+                busy={busy}
+                placeholder={
+                  useClip
+                    ? `以文搜图（${info?.aiMockMode === false ? "本地 CLIP" : "Mock CLIP"}）…`
+                    : "文件名 / 标签全文搜索…"
+                }
+                useClip={useClip}
+                onUseClip={setUseClip}
+                submitLabel="搜索"
+              />
             </div>
           ) : mode === "collect" ? (
             <div className="search-row search-row-actions">
@@ -7597,7 +8104,10 @@ export default function App() {
                       <button
                         type="button"
                         className="card-body"
-                        title={organizeTagText(a.tags) || a.filename}
+                        draggable
+                        title={`${organizeTagText(a.tags) || a.filename} · 拖到左侧主体分类可标记`}
+                        onDragStart={(event) => beginSubjectDrag(event, "asset", a.id)}
+                        onDragEnd={() => setSubjectDrop("")}
                         onClick={(e) => {
                           if (e.shiftKey) {
                             selectOrganizeRange(a.id, organizeVisibleIds);
@@ -7654,7 +8164,10 @@ export default function App() {
                       <button
                         type="button"
                         className="card-body"
-                        title={item.path}
+                        draggable
+                        title={`${item.path} · 拖到左侧主体分类可标记`}
+                        onDragStart={(event) => beginSubjectDrag(event, "path", item.path)}
+                        onDragEnd={() => setSubjectDrop("")}
                         onClick={(e) => {
                           if (e.shiftKey) {
                             selectOrganizeRange(`path:${item.path}`, organizeVisibleIds);
@@ -7712,7 +8225,10 @@ export default function App() {
                           <button
                             type="button"
                             className="card-body"
-                            title={organizeTagText(asset.tags)}
+                            draggable
+                            title={`${organizeTagText(asset.tags) || asset.filename} · 拖到左侧主体分类可标记`}
+                            onDragStart={(event) => beginSubjectDrag(event, "asset", asset.id)}
+                            onDragEnd={() => setSubjectDrop("")}
                             onClick={() => openAssetDetail(asset)}
                           >
                             <RatioThumb
@@ -7770,7 +8286,10 @@ export default function App() {
                             <button
                               type="button"
                               className="card-body"
-                              title={item.path}
+                              draggable
+                              title={`${item.path} · 拖到左侧主体分类可标记`}
+                              onDragStart={(event) => beginSubjectDrag(event, "path", item.path)}
+                              onDragEnd={() => setSubjectDrop("")}
                               onClick={(e) => {
                                 if (e.shiftKey) {
                                   selectOrganizeRange(`path:${item.path}`, organizeVisibleIds);
@@ -7813,6 +8332,37 @@ export default function App() {
               setBrowsePath(path);
             }}
             onPickMedia={setPicked}
+          />
+        ) : mode === "life" ? (
+          <LifeView
+            slot="grid"
+            collections={lifeCollections}
+            items={lifeItems}
+            album={lifeAlbum}
+            ready={lifeReady}
+            busy={busy}
+            pickedPath={picked?.path ?? null}
+            selectedPaths={browseSelected}
+            onAlbum={setLifeAlbum}
+            onCreate={(name) => void createLifeCollection(name)}
+            onRename={(id, name) => void renameLifeCollection(id, name)}
+            onDelete={(id) => void deleteLifeCollection(id)}
+            onAssign={(id) => void assignLife(id)}
+            onPick={(item) => {
+              setSelected(null);
+              setPicked(item);
+            }}
+            onToggle={(path) => {
+              setBrowseSelected((prev) => {
+                const next = new Set(prev);
+                if (next.has(path)) next.delete(path);
+                else next.add(path);
+                return next;
+              });
+            }}
+            onItemDragStart={beginLifeDrag}
+            onItemDragEnd={() => setLifeDropId("")}
+            filter={lifeQuery}
           />
         ) : mode === "collect" ? (
           <CollectView
@@ -8045,6 +8595,19 @@ export default function App() {
             >
               存档到云盘
             </button>
+            <button type="button" disabled={busy} onClick={() => void addToLife()}>
+              加入 LIFE
+            </button>
+            {mode === "life" && lifeAlbum !== "all" && lifeAlbum !== "inbox" ? (
+              <button type="button" disabled={busy} onClick={() => void unassignLife()}>
+                移出此合集
+              </button>
+            ) : null}
+            {mode === "life" ? (
+              <button type="button" disabled={busy} onClick={() => void removeFromLife()}>
+                移出 LIFE
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => {

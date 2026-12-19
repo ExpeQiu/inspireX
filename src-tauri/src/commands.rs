@@ -286,6 +286,67 @@ pub fn archive_to_cloud(paths: Vec<String>) -> Result<crate::cloud::CloudArchive
 }
 
 #[tauri::command]
+pub fn life_snapshot(state: State<'_, Arc<AppState>>) -> Result<crate::life::LifeSnapshot, String> {
+    crate::life::snapshot(&state)
+}
+
+#[tauri::command]
+pub fn life_add(
+    state: State<'_, Arc<AppState>>,
+    paths: Vec<String>,
+) -> Result<crate::life::LifeAddResult, String> {
+    crate::life::add_paths(&state, &paths)
+}
+
+#[tauri::command]
+pub fn life_create_collection(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<crate::life::LifeCollection, String> {
+    crate::life::create_collection(&state, &name)
+}
+
+#[tauri::command]
+pub fn life_rename_collection(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+    name: String,
+) -> Result<crate::life::LifeCollection, String> {
+    crate::life::rename_collection(&state, &collection_id, &name)
+}
+
+#[tauri::command]
+pub fn life_delete_collection(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+) -> Result<(), String> {
+    crate::life::delete_collection(&state, &collection_id)
+}
+
+#[tauri::command]
+pub fn life_assign(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+    paths: Vec<String>,
+) -> Result<crate::life::LifeAddResult, String> {
+    crate::life::assign(&state, &collection_id, &paths)
+}
+
+#[tauri::command]
+pub fn life_unassign(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+    paths: Vec<String>,
+) -> Result<usize, String> {
+    crate::life::unassign(&state, &collection_id, &paths)
+}
+
+#[tauri::command]
+pub fn life_remove(state: State<'_, Arc<AppState>>, paths: Vec<String>) -> Result<usize, String> {
+    crate::life::remove_paths(&state, &paths)
+}
+
+#[tauri::command]
 pub async fn list_browse_dir(
     path: Option<String>,
     limit: Option<usize>,
@@ -589,6 +650,28 @@ pub fn set_ai_settings(
             image,
             vision,
             video,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn get_mcp_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::mcp::McpView, String> {
+    Ok(crate::mcp::view(&state))
+}
+
+#[tauri::command]
+pub fn set_mcp_settings(
+    state: State<'_, Arc<AppState>>,
+    enabled: Option<bool>,
+    rotate_token: Option<bool>,
+) -> Result<crate::mcp::McpView, String> {
+    crate::mcp::apply(
+        &state,
+        crate::mcp::McpPatch {
+            enabled,
+            rotate_token,
         },
     )
 }
