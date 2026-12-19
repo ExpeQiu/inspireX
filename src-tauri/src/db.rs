@@ -211,7 +211,14 @@ fn migrate(conn: &Connection) -> DbResult<()> {
         CREATE TABLE IF NOT EXISTS life_items (
             path TEXT PRIMARY KEY,
             name TEXT NOT NULL,
-            added_at TEXT NOT NULL
+            added_at TEXT NOT NULL,
+            source_path TEXT
+        );
+        CREATE TABLE IF NOT EXISTS cloud_archives (
+            source_path TEXT PRIMARY KEY,
+            dest_path TEXT NOT NULL,
+            content_hash TEXT,
+            archived_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS life_memberships (
             collection_id TEXT NOT NULL,
@@ -220,6 +227,24 @@ fn migrate(conn: &Connection) -> DbResult<()> {
             PRIMARY KEY (collection_id, path),
             FOREIGN KEY (collection_id) REFERENCES life_collections(id) ON DELETE CASCADE,
             FOREIGN KEY (path) REFERENCES life_items(path) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS cloud_collections (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cloud_items (
+            path TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            added_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cloud_memberships (
+            collection_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            added_at TEXT NOT NULL,
+            PRIMARY KEY (collection_id, path),
+            FOREIGN KEY (collection_id) REFERENCES cloud_collections(id) ON DELETE CASCADE,
+            FOREIGN KEY (path) REFERENCES cloud_items(path) ON DELETE CASCADE
         );
 
         CREATE INDEX IF NOT EXISTS idx_assets_content_hash
@@ -232,6 +257,7 @@ fn migrate(conn: &Connection) -> DbResult<()> {
         "#,
     )?;
     add_column_if_missing(conn, "embeddings", "vector", "BLOB")?;
+    add_column_if_missing(conn, "life_items", "source_path", "TEXT")?;
     backfill_embedding_blobs(conn)?;
     Ok(())
 }
@@ -908,6 +934,9 @@ fn map_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "local".to_string()),
         source_ref: row.get(15)?,
+        content_hash: row
+            .get::<_, Option<String>>(16)?
+            .filter(|s| !s.is_empty()),
     })
 }
 
@@ -951,7 +980,7 @@ fn attach_tags(conn: &Connection, assets: &mut [Asset]) -> DbResult<()> {
 const ASSET_SELECT: &str = r#"
     SELECT id, filename, stored_path, thumb_path, mime, width, height, file_size,
            source_url, notes, folder_id, dominant_color, clip_status, created_at,
-           source_kind, source_ref
+           source_kind, source_ref, content_hash
     FROM assets
 "#;
 

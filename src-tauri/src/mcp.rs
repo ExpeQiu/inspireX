@@ -948,6 +948,13 @@ mod tests {
         let life_photo = state.library_path.join("shore.jpg");
         std::fs::write(&life_photo, b"jpeg").unwrap();
         crate::life::add_paths(&state, &[life_photo.display().to_string()]).unwrap();
+        let life_stored = crate::life::snapshot(&state)
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|item| item.name == "shore.jpg")
+            .unwrap()
+            .path;
 
         let found = call(&state, "search_photos", json!({ "text": "shore", "limit": 10 }));
         assert!(found["life"].as_array().unwrap().iter().any(|item| {
@@ -993,7 +1000,7 @@ mod tests {
         let life_got = call(
             &state,
             "download_photo",
-            json!({ "path": life_photo.display().to_string() }),
+            json!({ "path": life_stored }),
         );
         assert!(life_got["path"].as_str().unwrap().ends_with("shore.jpg"));
     }

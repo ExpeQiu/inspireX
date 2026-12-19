@@ -1,4 +1,4 @@
-//! 订阅 / AI 生图 / 收藏 / 云盘的存档目录。
+//! 订阅 / AI 生图 / 收藏 / 云盘 / LIFE 的存档目录。
 //! 已写入 `~/InspireX/archive-roots.json` 的路径优先；缺项才用分类根或环境变量。
 
 use crate::classify::{bucket_name, ClassifyFolder};
@@ -12,6 +12,7 @@ pub struct ArchivePaths {
     pub ai: PathBuf,
     pub collect: PathBuf,
     pub cloud: PathBuf,
+    pub life: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,6 +23,7 @@ pub struct ArchivePathsView {
     pub ai: String,
     pub collect: String,
     pub cloud: String,
+    pub life: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -32,6 +34,7 @@ pub struct ArchivePathsPatch {
     pub ai: String,
     pub collect: String,
     pub cloud: String,
+    pub life: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -45,6 +48,8 @@ struct ArchiveFile {
     collect: String,
     #[serde(default)]
     cloud: String,
+    #[serde(default)]
+    life: String,
 }
 
 pub fn config_file() -> PathBuf {
@@ -60,6 +65,7 @@ pub fn defaults(classify_root: &Path) -> ArchivePaths {
         ai: classify_root.join("AI创作"),
         collect: classify_root.join("收藏"),
         cloud: env_cloud_or_default(),
+        life: classify_root.join("LIFE"),
     }
 }
 
@@ -84,6 +90,9 @@ pub fn load_at(file: &Path, classify_root: &Path) -> ArchivePaths {
     if let Some(p) = nonempty(&saved.cloud) {
         paths.cloud = PathBuf::from(p);
     }
+    if let Some(p) = nonempty(&saved.life) {
+        paths.life = PathBuf::from(p);
+    }
     paths
 }
 
@@ -100,6 +109,7 @@ pub fn save_to(file: &Path, paths: &ArchivePaths) -> Result<(), String> {
         ai: paths.ai.display().to_string(),
         collect: paths.collect.display().to_string(),
         cloud: paths.cloud.display().to_string(),
+        life: paths.life.display().to_string(),
     };
     let json = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
     std::fs::write(file, json).map_err(|e| e.to_string())
@@ -108,6 +118,29 @@ pub fn save_to(file: &Path, paths: &ArchivePaths) -> Result<(), String> {
 pub fn saved_cloud() -> Option<PathBuf> {
     let saved = read_file(&config_file())?;
     nonempty(&saved.cloud).map(PathBuf::from)
+}
+
+pub fn saved_life() -> Option<PathBuf> {
+    let saved = read_file(&config_file())?;
+    nonempty(&saved.life).map(PathBuf::from)
+}
+
+pub fn default_life_root() -> PathBuf {
+    let library_path = std::env::var("INSPIREX_LIBRARY_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("InspireX")
+                .join("Library")
+        });
+    crate::classify::resolve_classify_root(&library_path).join("LIFE")
+}
+
+pub fn life_root() -> PathBuf {
+    saved_life().unwrap_or_else(default_life_root)
 }
 
 pub fn dir_for(paths: &ArchivePaths, source_kind: &str) -> Option<PathBuf> {
@@ -144,6 +177,7 @@ pub fn view_of(thumb: &Path, paths: &ArchivePaths) -> ArchivePathsView {
         ai: paths.ai.display().to_string(),
         collect: paths.collect.display().to_string(),
         cloud: paths.cloud.display().to_string(),
+        life: paths.life.display().to_string(),
     }
 }
 
@@ -202,6 +236,7 @@ mod tests {
                 ai: PathBuf::new(),
                 collect: dir.path().join("favs"),
                 cloud: dir.path().join("pan"),
+                life: dir.path().join("life-keep"),
             },
         )
         .unwrap();
@@ -210,11 +245,32 @@ mod tests {
         assert_eq!(loaded.ai, classify.join("AI创作"));
         assert_eq!(loaded.collect, dir.path().join("favs"));
         assert_eq!(loaded.cloud, dir.path().join("pan"));
+        assert_eq!(loaded.life, dir.path().join("life-keep"));
         assert_eq!(
             dir_for(&loaded, "web").unwrap(),
             dir.path().join("subs")
         );
         assert_eq!(dir_for(&loaded, "ai").unwrap(), classify.join("AI创作"));
         assert!(dir_for(&loaded, "local").is_none());
+    }
+
+    #[test]
+    fn blank_life_keeps_classify_default() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("archive-roots.json");
+        let classify = dir.path().join("Inspirex");
+        save_to(
+            &file,
+            &ArchivePaths {
+                subscribe: dir.path().join("subs"),
+                ai: dir.path().join("ai"),
+                collect: dir.path().join("favs"),
+                cloud: dir.path().join("pan"),
+                life: PathBuf::new(),
+            },
+        )
+        .unwrap();
+        let loaded = load_at(&file, &classify);
+        assert_eq!(loaded.life, classify.join("LIFE"));
     }
 }

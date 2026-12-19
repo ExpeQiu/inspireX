@@ -4,6 +4,7 @@ mod browse;
 mod classify;
 mod clip;
 mod cloud;
+mod cloud_album;
 mod collect;
 mod commands;
 mod db;
@@ -13,6 +14,7 @@ mod ingest;
 mod library;
 mod life;
 mod mcp;
+mod shelf;
 mod models;
 mod organize;
 mod photos_meta;
@@ -234,6 +236,13 @@ pub fn run() {
             commands::collect_url,
             commands::get_cloud_status,
             commands::archive_to_cloud,
+            commands::cloud_snapshot,
+            commands::cloud_create_collection,
+            commands::cloud_rename_collection,
+            commands::cloud_delete_collection,
+            commands::cloud_assign,
+            commands::cloud_unassign,
+            commands::library_shelved,
             commands::life_snapshot,
             commands::life_add,
             commands::life_create_collection,

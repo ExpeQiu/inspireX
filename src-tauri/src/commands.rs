@@ -281,8 +281,68 @@ pub fn get_cloud_status() -> crate::cloud::CloudStatus {
 }
 
 #[tauri::command]
-pub fn archive_to_cloud(paths: Vec<String>) -> Result<crate::cloud::CloudArchiveResult, String> {
-    crate::cloud::archive_to_cloud(paths)
+pub fn archive_to_cloud(
+    state: State<'_, Arc<AppState>>,
+    paths: Vec<String>,
+) -> Result<crate::cloud::CloudArchiveResult, String> {
+    crate::cloud::archive_to_cloud_for(&state, paths)
+}
+
+#[tauri::command]
+pub fn cloud_snapshot(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::cloud_album::CloudSnapshot, String> {
+    crate::cloud_album::snapshot(&state)
+}
+
+#[tauri::command]
+pub fn cloud_create_collection(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<crate::cloud_album::CloudCollection, String> {
+    crate::cloud_album::create_collection(&state, &name)
+}
+
+#[tauri::command]
+pub fn cloud_rename_collection(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+    name: String,
+) -> Result<crate::cloud_album::CloudCollection, String> {
+    crate::cloud_album::rename_collection(&state, &collection_id, &name)
+}
+
+#[tauri::command]
+pub fn cloud_delete_collection(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+) -> Result<(), String> {
+    crate::cloud_album::delete_collection(&state, &collection_id)
+}
+
+#[tauri::command]
+pub fn cloud_assign(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+    paths: Vec<String>,
+) -> Result<crate::cloud_album::CloudAssignResult, String> {
+    crate::cloud_album::assign(&state, &collection_id, &paths)
+}
+
+#[tauri::command]
+pub fn cloud_unassign(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+    paths: Vec<String>,
+) -> Result<usize, String> {
+    crate::cloud_album::unassign(&state, &collection_id, &paths)
+}
+
+#[tauri::command]
+pub fn library_shelved(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::shelf::LibraryShelved, String> {
+    crate::shelf::snapshot(&state)
 }
 
 #[tauri::command]
@@ -410,10 +470,11 @@ pub async fn list_all_linked_media(
     limit: Option<usize>,
     offset: Option<usize>,
     roots: Option<Vec<String>>,
+    include_shelved: Option<bool>,
 ) -> Result<ExternalListing, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        rpc::list_all_linked_media(&state, tag, limit, offset, roots)
+        rpc::list_all_linked_media(&state, tag, limit, offset, roots, include_shelved)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -691,6 +752,7 @@ pub fn set_archive_paths(
     ai: String,
     collect: String,
     cloud: String,
+    life: String,
 ) -> Result<crate::archives::ArchivePathsView, String> {
     crate::library::set_archive_paths(
         &state,
@@ -700,6 +762,7 @@ pub fn set_archive_paths(
             ai,
             collect,
             cloud,
+            life,
         },
     )
 }

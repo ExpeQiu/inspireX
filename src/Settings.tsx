@@ -24,6 +24,7 @@ type ArchiveView = {
   ai: string;
   collect: string;
   cloud: string;
+  life: string;
 };
 
 type Kind = "text" | "image" | "vision" | "video";
@@ -88,7 +89,12 @@ const ARCHIVES: { id: ArchiveKey; title: string; hint: string }[] = [
   {
     id: "cloud",
     title: "云盘",
-    hint: "「存档到云盘」克隆原文件的目录。同步由网盘客户端自己完成。",
+    hint: "「存档到云盘」拷贝原文件的目录。同步由网盘客户端自己完成。",
+  },
+  {
+    id: "life",
+    title: "LIFE",
+    hint: "「加入 LIFE」拷贝原图片和视频的目录。源文件留在原地。",
   },
 ];
 
@@ -113,7 +119,7 @@ function effectiveLabel(v: AiEndpointView | undefined, draft: Draft): string {
 }
 
 function emptyArchives(): ArchiveView {
-  return { thumb: "", subscribe: "", ai: "", collect: "", cloud: "" };
+  return { thumb: "", subscribe: "", ai: "", collect: "", cloud: "", life: "" };
 }
 
 type McpToolInfo = { name: string; description: string };
@@ -304,6 +310,7 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
         ai: archives.ai.trim(),
         collect: archives.collect.trim(),
         cloud: archives.cloud.trim(),
+        life: archives.life.trim(),
       });
       setArchives(saved);
       setFolderStatus("已保存。之后新写入的文件使用这些目录，已有文件留在原处。");
@@ -351,7 +358,7 @@ export function SettingsPanel({ onSaved }: { onSaved?: () => void }) {
       {tab === "folders" ? (
         <div className="settings-grid">
           <p className="hint">
-            管理缩放图，以及订阅、AI 生图、收藏、云盘的存档位置。改目录后只影响新文件。
+            管理缩放图，以及订阅、AI 生图、收藏、云盘、LIFE 的存档位置。改目录后只影响新文件。
           </p>
           {ARCHIVES.map((row) => (
             <div key={row.id} className="form-card settings-card">

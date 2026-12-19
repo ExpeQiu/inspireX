@@ -120,6 +120,10 @@ echo "[verify] 素材库隐藏名单"
 node --experimental-strip-types scripts/library-hidden.test.mjs
 ok "library hidden"
 
+echo "[verify] 素材库 LIFE/云盘去重"
+node --experimental-strip-types scripts/library-shelved.test.mjs
+ok "library shelved"
+
 echo "[verify] 框选多选"
 node --experimental-strip-types scripts/marquee.test.mjs
 ok "marquee"

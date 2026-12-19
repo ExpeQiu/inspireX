@@ -33,6 +33,13 @@ import {
   showItems,
   type HiddenLibrary,
 } from "./libraryHidden";
+import {
+  emptyShelved,
+  omitShelvedAssets,
+  omitShelvedPaths,
+  parseShelved,
+  type ShelvedLibrary,
+} from "./libraryShelved";
 import { BatchTagDialog } from "./BatchTagDialog";
 import { FolderPicker, type FolderPickerKind } from "./FolderPicker";
 import {
@@ -59,7 +66,7 @@ import {
 } from "./routes";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
-import { CloudView } from "./views/CloudView";
+import { CloudView, type CloudCollection, type CloudItem } from "./views/CloudView";
 import { LifeView, type LifeCollection, type LifeItem } from "./views/LifeView";
 import {
   CollectView,
@@ -108,6 +115,7 @@ type Asset = {
   sourceKind?: string | null;
   sourceRef?: string | null;
   fileSize?: number | null;
+  contentHash?: string | null;
 };
 
 type LibraryInfo = {
@@ -285,6 +293,8 @@ type CloudArchiveResult = {
 };
 type LifeSnapshot = { collections: LifeCollection[]; items: LifeItem[] };
 type LifeAddResult = { added: number; already: number; skipped: number };
+type CloudSnapshot = { root: string; collections: CloudCollection[]; items: CloudItem[] };
+type CloudAssignResult = { added: number; already: number; skipped: number };
 
 type OrganizeResult = {
   runId: string;
@@ -2125,6 +2135,12 @@ export default function App() {
   const [lifeReady, setLifeReady] = useState(false);
   const [lifeDropId, setLifeDropId] = useState("");
   const [lifeQuery, setLifeQuery] = useState("");
+  const [cloudCollections, setCloudCollections] = useState<CloudCollection[]>([]);
+  const [cloudItems, setCloudItems] = useState<CloudItem[]>([]);
+  const [cloudAlbum, setCloudAlbum] = useState("all");
+  const [cloudReady, setCloudReady] = useState(false);
+  const [cloudDropId, setCloudDropId] = useState("");
+  const [cloudQuery, setCloudQuery] = useState("");
   const [hubSuggestions, setHubSuggestions] = useState<HubSuggestion[]>([]);
   const [browsePath, setBrowsePath] = useState<string | null>(boot.browsePath);
   const [listing, setListing] = useState<ExternalListing | null>(null);
@@ -2135,6 +2151,7 @@ export default function App() {
   const [customFinderTags, setCustomFinderTags] = useState<FinderTag[]>(() => loadFinderCustom());
   const [hiddenFinderTags, setHiddenFinderTags] = useState<Set<string>>(() => loadFinderHidden());
   const [libraryHidden, setLibraryHidden] = useState<HiddenLibrary>(() => loadLibraryHidden());
+  const [libraryShelved, setLibraryShelved] = useState<ShelvedLibrary>(() => emptyShelved());
   const [pinnedFolders, setPinnedFolders] = useState<PinnedFolder[]>(() => loadPinnedFolders());
   const [pathAsk, setPathAsk] = useState<null | "files" | "hub-files" | "prompt-image">(null);
   const [pathDraft, setPathDraft] = useState("");
@@ -2634,9 +2651,19 @@ export default function App() {
     return list;
   }, [customFinderTags, hiddenFinderTags, tags]);
 
+  const refreshShelved = useCallback(async () => {
+    try {
+      const snap = await invoke<ShelvedLibrary>("library_shelved");
+      setLibraryShelved(parseShelved(snap));
+    } catch (e) {
+      console.warn("[inspirex]", { event: "library_shelved_fail", err: String(e) });
+    }
+  }, []);
+
   const refreshLibrary = useCallback(async (append = false) => {
     let assetN = 0;
     if (!append) {
+      await refreshShelved();
       const [lib, folds, tagList] = await Promise.all([
         invoke<LibraryInfo>("get_library_info"),
         invoke<Folder[]>("list_folders"),
@@ -2716,7 +2743,7 @@ export default function App() {
       }
       console.warn("[inspirex]", { event: "library_linked_fail", err: String(e) });
     }
-  }, [folderId, tagFilter, colorFilter, linkedFolderFilter]);
+  }, [folderId, tagFilter, colorFilter, linkedFolderFilter, refreshShelved]);
 
   const refreshFolders = useCallback(async () => {
     const folds = await invoke<Folder[]>("list_folders");
@@ -2724,6 +2751,7 @@ export default function App() {
   }, []);
 
   const refreshFolderView = useCallback(async (id: string) => {
+    await refreshShelved();
     const contents = await invoke<FolderContents>("list_folder_contents", {
       folderId: id,
     });
@@ -2742,7 +2770,7 @@ export default function App() {
     setStatus(
       `分类 · ${contents.folder.name} · ${contents.assets.length + contents.media.length} 项（虚拟索引，不复制文件）`,
     );
-  }, []);
+  }, [refreshShelved]);
 
   const pullSubjectFolders = useCallback(async () => {
     const linked = await invoke<number>("sync_subject_folders", {
@@ -3089,22 +3117,36 @@ export default function App() {
     }
   }, [browseKind, sourceLabel, loadHubStatus]);
 
-  const refreshCloud = useCallback(async (path?: string | null) => {
+  const refreshCloud = useCallback(async () => {
     setBusy(true);
     try {
       const status = await invoke<CloudStatus>("get_cloud_status");
       setCloudPath(status.path);
-      const target = path && path.length > 0 ? path : status.path;
-      const data = await invoke<ExternalListing>("list_browse_dir", {
-        path: target,
-        kind: "cloud",
-        limit: BROWSE_PAGE_SIZE,
-        offset: 0,
-      });
-      setListing({ ...data, path: target });
+      const snap = await invoke<CloudSnapshot>("cloud_snapshot");
+      setCloudCollections(snap.collections);
+      setCloudItems(snap.items);
+      setCloudPath(snap.root || status.path);
+      setCloudReady(true);
       setBrowseError(null);
+      setBrowseSelected((prev) => {
+        if (prev.size === 0) return prev;
+        const live = new Set(snap.items.map((item) => item.path));
+        const names = new Set(
+          [...prev]
+            .filter((path) => !live.has(path))
+            .map((path) => path.split("/").pop() || path),
+        );
+        const next = new Set<string>();
+        for (const path of prev) {
+          if (live.has(path)) next.add(path);
+        }
+        for (const item of snap.items) {
+          if (names.has(item.name)) next.add(item.path);
+        }
+        return next;
+      });
     } catch (e) {
-      setListing(null);
+      setCloudReady(true);
       setBrowseError(e instanceof Error ? e.message : String(e));
       setStatus(`云盘不可用: ${e}`);
     } finally {
@@ -3132,14 +3174,16 @@ export default function App() {
           dest: result.dest,
         });
         setStatus(`云盘已克隆 ${result.copied}，跳过 ${result.skipped}${err}`);
-        if (mode === "cloud") await refreshCloud(browsePath);
+        if (mode === "cloud") await refreshCloud();
+        await refreshShelved();
+        if (mode === "library") await refreshLibrary();
       } catch (e) {
         setStatus(`存档到云盘失败: ${e}`);
       } finally {
         setBusy(false);
       }
     },
-    [browsePath, mode, refreshCloud],
+    [mode, refreshCloud, refreshLibrary, refreshShelved],
   );
 
   const refreshLife = useCallback(async () => {
@@ -3174,13 +3218,14 @@ export default function App() {
     try {
       const paths = await selectedMediaPaths();
       if (paths.length === 0) {
-        setStatus("请先勾选相片");
+        setStatus("请先勾选图片或视频");
         return;
       }
       const result = await invoke<LifeAddResult>("life_add", { paths });
       console.info("[inspirex]", { event: "life_add", ...result });
       await refreshLife();
-      const parts = [`加入 LIFE ${result.added} 张`];
+      await refreshShelved();
+      const parts = [`加入 LIFE ${result.added} 项`];
       if (result.already) parts.push(`已在 LIFE ${result.already}`);
       if (result.skipped) parts.push(`跳过 ${result.skipped}`);
       setStatus(parts.join("，"));
@@ -3190,7 +3235,7 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  }, [mode, openLife, refreshLife, selectedMediaPaths]);
+  }, [mode, openLife, refreshLife, refreshShelved, selectedMediaPaths]);
 
   const createLifeCollection = useCallback(
     async (name: string) => {
@@ -3257,7 +3302,7 @@ export default function App() {
           ? [...new Set(explicitPaths.map((path) => path.trim()).filter(Boolean))]
           : await selectedMediaPaths();
         if (paths.length === 0) {
-          setStatus("请先勾选相片");
+          setStatus("请先勾选图片或视频");
           return;
         }
         const result = await invoke<LifeAddResult>("life_assign", { collectionId, paths });
@@ -3328,15 +3373,143 @@ export default function App() {
       const removed = await invoke<number>("life_remove", { paths });
       console.info("[inspirex]", { event: "life_remove", removed });
       await refreshLife();
+      await refreshShelved();
       setBrowseSelected(new Set());
       setLibSelected(new Set());
-      setStatus(`已移出 LIFE ${removed} 张`);
+      setStatus(`已移出 LIFE ${removed} 项，对应文件已删除`);
     } catch (e) {
       setStatus(`移出 LIFE 失败: ${e}`);
     } finally {
       setBusy(false);
     }
-  }, [refreshLife, selectedMediaPaths]);
+  }, [refreshLife, refreshShelved, selectedMediaPaths]);
+
+  const createCloudCollection = useCallback(
+    async (name: string) => {
+      setBusy(true);
+      try {
+        const created = await invoke<CloudCollection>("cloud_create_collection", { name });
+        console.info("[inspirex]", { event: "cloud_create_collection", id: created.id, name: created.name });
+        await refreshCloud();
+        setCloudAlbum(created.id);
+        setStatus(`已创建分类「${created.name}」`);
+      } catch (e) {
+        setStatus(`创建分类失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshCloud],
+  );
+
+  const renameCloudCollection = useCallback(
+    async (id: string, name: string) => {
+      setBusy(true);
+      try {
+        const renamed = await invoke<CloudCollection>("cloud_rename_collection", {
+          collectionId: id,
+          name,
+        });
+        await refreshCloud();
+        setStatus(`分类已改名为「${renamed.name}」`);
+      } catch (e) {
+        setStatus(`改名失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshCloud],
+  );
+
+  const deleteCloudCollection = useCallback(
+    async (id: string) => {
+      const name = cloudCollections.find((collection) => collection.id === id)?.name ?? "分类";
+      setBusy(true);
+      try {
+        await invoke("cloud_delete_collection", { collectionId: id });
+        console.info("[inspirex]", { event: "cloud_delete_collection", id });
+        if (cloudAlbum === id) setCloudAlbum("all");
+        await refreshCloud();
+        setStatus(`已删除分类「${name}」，文件仍在云盘`);
+      } catch (e) {
+        setStatus(`删除分类失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [cloudAlbum, cloudCollections, refreshCloud],
+  );
+
+  const assignCloud = useCallback(
+    async (collectionId: string, explicitPaths?: string[]) => {
+      const name = cloudCollections.find((collection) => collection.id === collectionId)?.name ?? "分类";
+      setBusy(true);
+      try {
+        const paths = explicitPaths
+          ? [...new Set(explicitPaths.map((path) => path.trim()).filter(Boolean))]
+          : [...browseSelected];
+        if (paths.length === 0) {
+          setStatus("请先勾选云盘里的文件");
+          return;
+        }
+        const result = await invoke<CloudAssignResult>("cloud_assign", { collectionId, paths });
+        console.info("[inspirex]", { event: "cloud_assign", collectionId, ...result });
+        await refreshCloud();
+        setCloudAlbum(collectionId);
+        if (explicitPaths) {
+          setBrowseSelected(new Set());
+        }
+        const parts = [`已归入「${name}」 ${result.added} 项`];
+        if (result.already) parts.push(`已在其中 ${result.already}`);
+        if (result.skipped) parts.push(`跳过 ${result.skipped}`);
+        setStatus(parts.join("，"));
+      } catch (e) {
+        setStatus(`归入分类失败: ${e}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [browseSelected, cloudCollections, refreshCloud],
+  );
+
+  const beginCloudDrag = (event: ReactDragEvent, path: string) => {
+    const paths = browseSelected.has(path) ? [...browseSelected] : [path];
+    event.dataTransfer.setData("text/plain", `inspirex-cloud:${JSON.stringify({ paths })}`);
+    event.dataTransfer.effectAllowed = "copy";
+    console.info("[inspirex]", { event: "cloud_drag_start", paths: paths.length });
+  };
+
+  const dropOnCloudCollection = (id: string, raw: string) => {
+    setCloudDropId("");
+    if (!raw.startsWith("inspirex-cloud:")) return;
+    let paths: string[] = [];
+    try {
+      const parsed = JSON.parse(raw.slice("inspirex-cloud:".length)) as { paths?: unknown };
+      paths = Array.isArray(parsed.paths)
+        ? parsed.paths.filter((path): path is string => typeof path === "string" && path.length > 0)
+        : [];
+    } catch {
+      paths = [];
+    }
+    void assignCloud(id, paths);
+  };
+
+  const unassignCloud = useCallback(async () => {
+    if (cloudAlbum === "all" || cloudAlbum === "inbox") return;
+    const name = cloudCollections.find((collection) => collection.id === cloudAlbum)?.name ?? "分类";
+    setBusy(true);
+    try {
+      const paths = [...browseSelected];
+      const removed = await invoke<number>("cloud_unassign", { collectionId: cloudAlbum, paths });
+      await refreshCloud();
+      setBrowseSelected(new Set());
+      setStatus(`已从「${name}」移出 ${removed} 项`);
+    } catch (e) {
+      setStatus(`移出分类失败: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [browseSelected, cloudAlbum, cloudCollections, refreshCloud]);
 
   const applyFinderTagToSelection = useCallback(
     async (tag: FinderTag, remove = false) => {
@@ -3625,6 +3798,7 @@ export default function App() {
         const linked = await invoke<ExternalListing>("list_all_linked_media", {
           limit: 200,
           offset,
+          includeShelved: true,
         });
         linkedMedia.push(...linked.media.filter((item) => item.kind === "image"));
         if (!linked.truncated || linked.media.length === 0) break;
@@ -4045,6 +4219,7 @@ export default function App() {
       return;
     }
     if (mode === "subscribed") {
+      refreshShelved().catch(() => {});
       refreshSources().catch((e) => setStatus(String(e)));
       refreshSubscribeResults(sourceFilterId).catch((e) => setStatus(String(e)));
       return;
@@ -4054,11 +4229,15 @@ export default function App() {
       return;
     }
     if (mode === "collected") {
+      refreshShelved().catch(() => {});
       refreshCollectedShelf().catch((e) => setStatus(String(e)));
       return;
     }
     if (mode === "cloud") {
-      refreshCloud(browsePath).catch((e) => setStatus(String(e)));
+      refreshCloud().catch((e) => {
+        setCloudReady(true);
+        setStatus(String(e));
+      });
       return;
     }
     if (mode === "life") {
@@ -4070,6 +4249,7 @@ export default function App() {
     }
     if (mode === "settings" || mode === "organize") return;
     if (mode === "created" || (mode === "generate" && generateView === "created")) {
+      if (mode === "created") refreshShelved().catch(() => {});
       refreshCreatedResults().catch((e) => setStatus(String(e)));
       return;
     }
@@ -4641,24 +4821,26 @@ export default function App() {
       setStatus(q ? `LIFE 筛选「${query.trim()}」· ${n} 张` : `LIFE · ${lifeItems.length} 张`);
       return;
     }
-    if (mode === "browse" || mode === "cloud") {
+    if (mode === "cloud") {
+      const q = query.trim().toLowerCase();
+      setCloudQuery(q);
+      const n = cloudItems.filter((item) => !q || item.name.toLowerCase().includes(q)).length;
+      setStatus(q ? `云盘筛选「${query.trim()}」· ${n} 项` : `云盘 · ${cloudItems.length} 项`);
+      return;
+    }
+    if (mode === "browse") {
       const q = query.trim().toLowerCase();
       if (!q) {
-        if (mode === "cloud") await refreshCloud(browsePath);
-        else await refreshBrowse(browsePath);
+        await refreshBrowse(browsePath);
         return;
       }
       if (!listing) return;
       const media = listing.media.filter((m) => m.name.toLowerCase().includes(q));
       const foldersFiltered = listing.folders.filter(
-        (f) => (mode === "cloud" || !sidebarHidden.has(f.path)) && f.name.toLowerCase().includes(q),
+        (f) => !sidebarHidden.has(f.path) && f.name.toLowerCase().includes(q),
       );
       setListing({ ...listing, media, folders: foldersFiltered, totalMedia: media.length });
-      setStatus(
-        mode === "cloud"
-          ? `云盘筛选「${query}」· ${foldersFiltered.length + media.length} 项`
-          : `当前目录筛选「${query}」· ${media.length} 媒体`,
-      );
+      setStatus(`当前目录筛选「${query}」· ${media.length} 媒体`);
       return;
     }
     if (mode === "generate" && generateView === "prompt") {
@@ -5572,10 +5754,11 @@ export default function App() {
   };
 
   const selectBrowseRange = (toPath: string) => {
-    const paths = omitHiddenPaths(
-      mode === "library" ? libraryMedia : (listing?.media ?? []),
-      libraryHidden,
-    ).map((item) => item.path);
+    const visible =
+      mode === "library"
+        ? omitShelvedPaths(omitHiddenPaths(libraryMedia, libraryHidden), libraryShelved)
+        : omitHiddenPaths(listing?.media ?? [], libraryHidden);
+    const paths = visible.map((item) => item.path);
     const anchor = browseAnchorRef.current ?? toPath;
     const i1 = paths.indexOf(anchor);
     const i2 = paths.indexOf(toPath);
@@ -5768,8 +5951,17 @@ export default function App() {
       return `收藏 · 入库 ${omitHiddenAssets(assets, libraryHidden).length}${tagFilter ? ` · 标签 ${tagFilter}` : ""}（亦在全部素材中）`;
     }
     if (mode === "cloud") {
-      const n = (listing?.media.length ?? 0) + (listing?.folders.length ?? 0);
-      return `云盘 · ${n} 项 · ${cloudPath || "…"} · 同步在百度网盘客户端配置`;
+      const album =
+        cloudAlbum === "inbox"
+          ? "未归类"
+          : cloudCollections.find((collection) => collection.id === cloudAlbum)?.name;
+      const n =
+        cloudAlbum === "all"
+          ? cloudItems.length
+          : cloudAlbum === "inbox"
+            ? cloudItems.filter((item) => item.collectionIds.length === 0).length
+            : cloudItems.filter((item) => item.collectionIds.includes(cloudAlbum)).length;
+      return `云盘${album ? ` · ${album}` : ""} · ${n} 项 · ${cloudCollections.length} 个分类 · ${cloudPath || "…"} · 同步在百度网盘客户端配置`;
     }
     if (mode === "life") {
       const album =
@@ -5911,18 +6103,30 @@ export default function App() {
     lifeAlbum,
     lifeCollections,
     lifeItems,
+    cloudAlbum,
+    cloudCollections,
+    cloudItems,
     listing?.media.length,
     listing?.folders.length,
     libraryHidden,
+    libraryShelved,
   ]);
 
   const currentModule = appModule(mode);
-  const shownFolderAssets = omitHiddenAssets(folderAssets, libraryHidden);
-  const shownFolderMedia = omitHiddenPaths(folderMedia, libraryHidden);
+  const shownFolderAssets = omitShelvedAssets(
+    omitHiddenAssets(folderAssets, libraryHidden),
+    libraryShelved,
+    libraryRoot,
+  );
+  const shownFolderMedia = omitShelvedPaths(omitHiddenPaths(folderMedia, libraryHidden), libraryShelved);
   const libraryShelfAssets =
-    currentModule === "library" ? omitHiddenAssets(assets, libraryHidden) : assets;
+    currentModule === "library"
+      ? omitShelvedAssets(omitHiddenAssets(assets, libraryHidden), libraryShelved, libraryRoot)
+      : assets;
   const libraryShelfMedia =
-    currentModule === "library" ? omitHiddenPaths(libraryMedia, libraryHidden) : libraryMedia;
+    currentModule === "library"
+      ? omitShelvedPaths(omitHiddenPaths(libraryMedia, libraryHidden), libraryShelved)
+      : libraryMedia;
   const concealPick = concealTargets(
     [...libSelected],
     [...browseSelected],
@@ -6090,6 +6294,9 @@ export default function App() {
       if (mode === "cloud") return;
       console.info("[inspirex]", { event: "module_switch", module: "cloud" });
       setMode("cloud");
+      setCloudAlbum("all");
+      setCloudQuery("");
+      setQuery("");
       setBrowsePath(null);
       setViewFolderId(null);
       setSelected(null);
@@ -7230,14 +7437,34 @@ export default function App() {
           <CloudView
             slot="sidebar"
             cloudPath={cloudPath}
-            listing={listing}
-            browseError={browseError}
+            collections={cloudCollections}
+            items={cloudItems}
+            album={cloudAlbum}
+            ready={cloudReady}
+            busy={busy}
             pickedPath={picked?.path ?? null}
-            onOpenFolder={(path) => {
-              setPicked(null);
-              setBrowsePath(path);
+            selectedPaths={browseSelected}
+            onAlbum={setCloudAlbum}
+            onCreate={(name) => void createCloudCollection(name)}
+            onRename={(id, name) => void renameCloudCollection(id, name)}
+            onDelete={(id) => void deleteCloudCollection(id)}
+            onAssign={(id) => void assignCloud(id)}
+            onPick={(item) => {
+              setSelected(null);
+              setPicked(item);
             }}
-            onPickMedia={setPicked}
+            onToggle={(path) => {
+              setBrowseSelected((prev) => {
+                const next = new Set(prev);
+                if (next.has(path)) next.delete(path);
+                else next.add(path);
+                return next;
+              });
+            }}
+            dropCollectionId={cloudDropId}
+            onCollectionDragOver={setCloudDropId}
+            onCollectionDragLeave={(id) => setCloudDropId((current) => (current === id ? "" : current))}
+            onCollectionDrop={dropOnCloudCollection}
           />
         ) : sidebarModule === "life" ? (
           <LifeView
@@ -7489,30 +7716,21 @@ export default function App() {
             </div>
           ) : mode === "cloud" ? (
             <div className="search-row search-row-actions">
-              {listing?.parent ? (
-                <button type="button" onClick={() => setBrowsePath(listing.parent!)} disabled={busy}>
-                  上级
-                </button>
-              ) : null}
               <MediaSearch
                 query={query}
                 onQuery={setQuery}
                 onSubmit={() => void onSearch()}
                 busy={busy}
-                placeholder={
-                  useClip
-                    ? `以文搜图（${info?.aiMockMode === false ? "本地 CLIP" : "Mock CLIP"}）…`
-                    : "文件名 / 标签全文搜索…"
-                }
-                useClip={useClip}
+                placeholder="按文件名筛选云盘…"
+                useClip={false}
                 onUseClip={setUseClip}
-                submitLabel="搜索"
+                submitLabel="筛选"
               />
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => {
-                  refreshCloud(browsePath).catch((e) => setStatus(String(e)));
+                  refreshCloud().catch((e) => setStatus(String(e)));
                 }}
               >
                 刷新
@@ -8323,15 +8541,33 @@ export default function App() {
           <CloudView
             slot="grid"
             cloudPath={cloudPath}
-            listing={listing}
-            browseError={browseError}
+            collections={cloudCollections}
+            items={cloudItems}
+            album={cloudAlbum}
+            ready={cloudReady}
+            busy={busy}
             pickedPath={picked?.path ?? null}
             selectedPaths={browseSelected}
-            onOpenFolder={(path) => {
-              setPicked(null);
-              setBrowsePath(path);
+            onAlbum={setCloudAlbum}
+            onCreate={(name) => void createCloudCollection(name)}
+            onRename={(id, name) => void renameCloudCollection(id, name)}
+            onDelete={(id) => void deleteCloudCollection(id)}
+            onAssign={(id) => void assignCloud(id)}
+            onPick={(item) => {
+              setSelected(null);
+              setPicked(item);
             }}
-            onPickMedia={setPicked}
+            onToggle={(path) => {
+              setBrowseSelected((prev) => {
+                const next = new Set(prev);
+                if (next.has(path)) next.delete(path);
+                else next.add(path);
+                return next;
+              });
+            }}
+            onItemDragStart={beginCloudDrag}
+            onItemDragEnd={() => setCloudDropId("")}
+            filter={cloudQuery}
           />
         ) : mode === "life" ? (
           <LifeView
@@ -8601,6 +8837,11 @@ export default function App() {
             {mode === "life" && lifeAlbum !== "all" && lifeAlbum !== "inbox" ? (
               <button type="button" disabled={busy} onClick={() => void unassignLife()}>
                 移出此合集
+              </button>
+            ) : null}
+            {mode === "cloud" && cloudAlbum !== "all" && cloudAlbum !== "inbox" ? (
+              <button type="button" disabled={busy} onClick={() => void unassignCloud()}>
+                移出此分类
               </button>
             ) : null}
             {mode === "life" ? (

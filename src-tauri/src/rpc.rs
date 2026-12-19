@@ -483,6 +483,8 @@ pub fn list_folder_contents(state: &AppState, folder_id: String) -> Result<Folde
             assets.push(a);
         }
     }
+    media = crate::shelf::omit_media(state, media, |item| item.path.as_str())?;
+    assets = omit_shelved_assets(state, assets)?;
     log::info!(
         target: "inspirex",
         "folder_contents id={} name={} assets={} media={}",
@@ -496,6 +498,34 @@ pub fn list_folder_contents(state: &AppState, folder_id: String) -> Result<Folde
         assets,
         media,
     })
+}
+
+fn omit_shelved_assets(state: &AppState, assets: Vec<Asset>) -> Result<Vec<Asset>, String> {
+    let shelved = crate::shelf::snapshot(state)?;
+    if shelved.paths.is_empty() && shelved.hashes.is_empty() {
+        return Ok(assets);
+    }
+    let paths: std::collections::HashSet<String> = shelved.paths.into_iter().collect();
+    let hashes: std::collections::HashSet<String> = shelved.hashes.into_iter().collect();
+    let root = state.library_path.clone();
+    Ok(assets
+        .into_iter()
+        .filter(|asset| {
+            if asset
+                .content_hash
+                .as_ref()
+                .is_some_and(|hash| hashes.contains(hash))
+            {
+                return false;
+            }
+            let abs = if asset.stored_path.starts_with('/') {
+                asset.stored_path.clone()
+            } else {
+                root.join(&asset.stored_path).display().to_string()
+            };
+            !paths.contains(&abs) && !paths.contains(&asset.stored_path)
+        })
+        .collect())
 }
 
 pub fn add_to_folder(
@@ -868,6 +898,8 @@ struct AllLinkedArgs {
     limit: Option<usize>,
     offset: Option<usize>,
     roots: Option<Vec<String>>,
+    /// 整理等页面要看到已进 LIFE / 云盘的源文件。素材库默认滤掉。
+    include_shelved: Option<bool>,
 }
 
 fn marked_paths(state: &AppState, tag: &str) -> Vec<std::path::PathBuf> {
@@ -887,9 +919,11 @@ pub fn list_all_linked_media(
     limit: Option<usize>,
     offset: Option<usize>,
     roots: Option<Vec<String>>,
+    include_shelved: Option<bool>,
 ) -> Result<ExternalListing, String> {
     let media_limit = limit.unwrap_or(72);
     let media_offset = offset.unwrap_or(0);
+    let keep_shelved = include_shelved.unwrap_or(false);
     let tag = tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let linked = crate::browse::linked_source_roots_filtered(roots.as_deref());
     if let Some(tag) = tag {
@@ -915,6 +949,7 @@ pub fn list_all_linked_media(
                 }
             }
         }
+        media = crate::shelf::omit_media_unless(state, media, |item| item.path.as_str(), keep_shelved)?;
         let total = media.len();
         let page: Vec<_> = media
             .into_iter()
@@ -942,11 +977,26 @@ pub fn list_all_linked_media(
             total_media: total,
         });
     }
-    Ok(crate::browse::list_all_linked_media(
-        media_limit,
-        media_offset,
-        roots.as_deref(),
-    ))
+    let listing = crate::browse::list_all_linked_media(2000, 0, roots.as_deref());
+    let media = crate::shelf::omit_media_unless(
+        state,
+        listing.media,
+        |item| item.path.as_str(),
+        keep_shelved,
+    )?;
+    let total = media.len();
+    let page: Vec<_> = media
+        .into_iter()
+        .skip(media_offset)
+        .take(media_limit)
+        .collect();
+    let truncated = media_offset + page.len() < total || listing.truncated;
+    Ok(crate::browse::ExternalListing {
+        media: page,
+        truncated,
+        total_media: total,
+        ..listing
+    })
 }
 
 pub fn list_browse_by_tag(
@@ -1599,7 +1649,14 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         }
         "list_all_linked_media" => {
             let a: AllLinkedArgs = parse(&args)?;
-            let listing = list_all_linked_media(state, a.tag, a.limit, a.offset, a.roots)?;
+            let listing = list_all_linked_media(
+                state,
+                a.tag,
+                a.limit,
+                a.offset,
+                a.roots,
+                a.include_shelved,
+            )?;
             crate::thumb::spawn_warmup(
                 state.thumb_root(),
                 listing.media.iter().map(|m| m.path.clone()).collect(),
@@ -1718,8 +1775,39 @@ pub fn dispatch(state: &AppState, cmd: &str, args: Value) -> Result<Value, Strin
         "get_cloud_status" => json_ok(crate::cloud::cloud_status()),
         "archive_to_cloud" => {
             let a: CopyHubArgs = parse(&args)?;
-            json_ok(crate::cloud::archive_to_cloud(a.paths)?)
+            json_ok(crate::cloud::archive_to_cloud_for(state, a.paths)?)
         }
+        "cloud_snapshot" => json_ok(crate::cloud_album::snapshot(state)?),
+        "cloud_create_collection" => {
+            let a: LifeNameArgs = parse(&args)?;
+            json_ok(crate::cloud_album::create_collection(state, &a.name)?)
+        }
+        "cloud_rename_collection" => {
+            let a: LifeNameArgs = parse(&args)?;
+            json_ok(crate::cloud_album::rename_collection(
+                state,
+                &a.collection_id,
+                &a.name,
+            )?)
+        }
+        "cloud_delete_collection" => {
+            let a: LifeNameArgs = parse(&args)?;
+            crate::cloud_album::delete_collection(state, &a.collection_id)?;
+            json_ok(true)
+        }
+        "cloud_assign" => {
+            let a: LifeNameArgs = parse(&args)?;
+            json_ok(crate::cloud_album::assign(state, &a.collection_id, &a.paths)?)
+        }
+        "cloud_unassign" => {
+            let a: LifeNameArgs = parse(&args)?;
+            json_ok(crate::cloud_album::unassign(
+                state,
+                &a.collection_id,
+                &a.paths,
+            )?)
+        }
+        "library_shelved" => json_ok(crate::shelf::snapshot(state)?),
         "life_snapshot" => json_ok(crate::life::snapshot(state)?),
         "life_add" => {
             let a: CopyHubArgs = parse(&args)?;

@@ -39,6 +39,10 @@ export type LifeViewProps = {
   filter?: string;
 };
 
+function mediaKind(name: string): ExternalItem["kind"] {
+  return /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(name) ? "video" : "image";
+}
+
 function visibleItems(items: LifeItem[], album: string, filter = ""): LifeItem[] {
   const scoped =
     album === "inbox"
@@ -69,7 +73,7 @@ function LifeSidebar(props: LifeViewProps) {
   };
   return (
     <>
-      <p className="nav-hint">相片合集。框选或勾选后，拖到左侧合集即可归类。原文件留在原地。</p>
+      <p className="nav-hint">相片和视频合集。加入时拷贝原文件到 LIFE 存放目录。框选或勾选后，拖到左侧合集即可归类。</p>
       <form
         className="life-create"
         onSubmit={(e) => {
@@ -198,7 +202,10 @@ function LifeFolderCover({ items }: { items: LifeItem[] }) {
   return (
     <div className={`life-folder-cover ${layout}`}>
       {cover.map((item) => (
-        <ExternalThumb key={item.path} item={{ path: item.path, name: item.name, kind: "image" }} />
+        <ExternalThumb
+          key={item.path}
+          item={{ path: item.path, name: item.name, kind: mediaKind(item.name) }}
+        />
       ))}
     </div>
   );
@@ -248,14 +255,14 @@ function LifeGrid(props: LifeViewProps) {
     }
     const hint =
       props.album === "all"
-        ? "在其他页面勾选相片，点「加入 LIFE」。"
+        ? "在其他页面勾选图片或视频，点「加入 LIFE」。原文件会拷贝到 LIFE 存放目录。"
         : props.album === "inbox"
           ? "未归类的相片会在这里。框选后拖到左侧合集，或点合集旁的 +。"
           : `「${albumName}」还没有相片。框选后拖到左侧该合集，或点合集旁的 +。`;
     return (
       <section className="grid">
         <div className="empty">
-          <p>{props.album === "all" ? "LIFE 还是空的。" : "这里还没有相片。"}</p>
+          <p>{props.album === "all" ? "LIFE 还是空的。" : "这里还没有内容。"}</p>
           <p className="hint">{hint}</p>
         </div>
       </section>
@@ -279,7 +286,7 @@ function LifeGrid(props: LifeViewProps) {
         </button>
       ))}
       {loose.map((item) => {
-        const media: ExternalItem = { path: item.path, name: item.name, kind: "image" };
+        const media: ExternalItem = { path: item.path, name: item.name, kind: mediaKind(item.name) };
         return (
           <div
             key={item.path}

@@ -145,6 +145,7 @@ impl AppState {
                 ai: library_path.join("classify").join("AI创作"),
                 collect: library_path.join("classify").join("收藏"),
                 cloud: library_path.join("cloud"),
+                life: library_path.join("life"),
             }),
             thumb_root: RwLock::new(library_path.join("thumb-cache")),
             ai_mock_mode: true,
@@ -178,7 +179,12 @@ impl AppState {
         crate::classify::ensure_buckets(&self.classify_root)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         let archives = self.archives.read();
-        for dir in [&archives.subscribe, &archives.ai, &archives.collect] {
+        for dir in [
+            &archives.subscribe,
+            &archives.ai,
+            &archives.collect,
+            &archives.life,
+        ] {
             std::fs::create_dir_all(dir)?;
         }
         Ok(())
@@ -232,18 +238,20 @@ pub fn set_archive_paths(
         ai: normalize_archive_dir("AI 生图", &patch.ai)?,
         collect: normalize_archive_dir("收藏", &patch.collect)?,
         cloud: normalize_archive_dir("云盘", &patch.cloud)?,
+        life: normalize_archive_dir("LIFE", &patch.life)?,
     };
     set_thumb_root(state, &thumb.display().to_string())?;
     archives::save(&next)?;
     *state.archives.write() = next;
     log::info!(
         target: "inspirex",
-        "archive_paths thumb={} subscribe={} ai={} collect={} cloud={}",
+        "archive_paths thumb={} subscribe={} ai={} collect={} cloud={} life={}",
         state.thumb_root().display(),
         state.archives.read().subscribe.display(),
         state.archives.read().ai.display(),
         state.archives.read().collect.display(),
-        state.archives.read().cloud.display()
+        state.archives.read().cloud.display(),
+        state.archives.read().life.display()
     );
     Ok(archive_paths(state))
 }

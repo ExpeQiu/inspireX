@@ -1915,8 +1915,11 @@ pub fn ensure_readable(path: &Path) -> Result<PathBuf, String> {
     if let Ok(p) = ensure_under_kind(path, "cloud") {
         return Ok(p);
     }
+    if let Ok(p) = ensure_under_root(path, &crate::archives::life_root()) {
+        return Ok(p);
+    }
     Err(format!(
-        "仅允许浏览外置卷、本机目录、中转站或云盘，收到: {}",
+        "仅允许浏览外置卷、本机目录、中转站、云盘或 LIFE，收到: {}",
         path.display()
     ))
 }

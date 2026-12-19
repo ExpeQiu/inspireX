@@ -64,13 +64,52 @@ pub fn archive_to_cloud(paths: Vec<String>) -> Result<CloudArchiveResult, String
     archive_into(&root, &paths)
 }
 
+pub fn archive_to_cloud_for(
+    state: &crate::library::AppState,
+    paths: Vec<String>,
+) -> Result<CloudArchiveResult, String> {
+    let root = state.archives.read().cloud.clone();
+    std::fs::create_dir_all(&root).map_err(|e| format!("无法创建云盘目录 {}: {e}", root.display()))?;
+    let (result, pairs) = archive_mapped(&root, &paths)?;
+    for (src, dest) in pairs {
+        crate::shelf::remember_cloud_archive(state, Path::new(&src), Path::new(&dest))?;
+    }
+    Ok(result)
+}
+
+/// 把单个媒体文件放到 `root`。返回目标路径，以及是否新写入。
+pub fn clone_media_file(root: &Path, src: &Path) -> Result<(PathBuf, bool), String> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let src = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
+    if path_under(&src, &root) {
+        return Ok((src, false));
+    }
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    match place_clone(&root, &src, &name)? {
+        Place::Copied(dest) => Ok((dest, true)),
+        Place::Skipped(dest) => Ok((dest, false)),
+    }
+}
+
 pub fn archive_into(root: &Path, paths: &[String]) -> Result<CloudArchiveResult, String> {
+    archive_mapped(root, paths).map(|(result, _)| result)
+}
+
+pub fn archive_mapped(
+    root: &Path,
+    paths: &[String],
+) -> Result<(CloudArchiveResult, Vec<(String, String)>), String> {
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let run_id = Uuid::new_v4().to_string();
     let mut copied = 0usize;
     let mut skipped = 0usize;
     let mut errors = Vec::new();
+    let mut pairs = Vec::new();
     for raw in paths {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -100,6 +139,10 @@ pub fn archive_into(root: &Path, paths: &[String]) -> Result<CloudArchiveResult,
             match place_clone(&root, &file, &name) {
                 Ok(Place::Copied(dest)) => {
                     copied += 1;
+                    pairs.push((
+                        file.canonicalize().unwrap_or(file.clone()).display().to_string(),
+                        dest.display().to_string(),
+                    ));
                     log::info!(
                         target: "inspirex",
                         "cloud_archive run_id={} src={} dest={}",
@@ -108,7 +151,13 @@ pub fn archive_into(root: &Path, paths: &[String]) -> Result<CloudArchiveResult,
                         dest.display()
                     );
                 }
-                Ok(Place::Skipped) => skipped += 1,
+                Ok(Place::Skipped(dest)) => {
+                    skipped += 1;
+                    pairs.push((
+                        file.canonicalize().unwrap_or(file.clone()).display().to_string(),
+                        dest.display().to_string(),
+                    ));
+                }
                 Err(e) => errors.push(e),
             }
         }
@@ -121,25 +170,28 @@ pub fn archive_into(root: &Path, paths: &[String]) -> Result<CloudArchiveResult,
         skipped,
         errors.len()
     );
-    Ok(CloudArchiveResult {
-        copied,
-        skipped,
-        dest: root.display().to_string(),
-        errors,
-        run_id,
-    })
+    Ok((
+        CloudArchiveResult {
+            copied,
+            skipped,
+            dest: root.display().to_string(),
+            errors,
+            run_id,
+        },
+        pairs,
+    ))
 }
 
 enum Place {
     Copied(PathBuf),
-    Skipped,
+    Skipped(PathBuf),
 }
 
 fn place_clone(root: &Path, src: &Path, name: &str) -> Result<Place, String> {
     let direct = root.join(name);
     if direct.exists() {
         if same_bytes(src, &direct)? {
-            return Ok(Place::Skipped);
+            return Ok(Place::Skipped(direct));
         }
     }
     let dest = if direct.exists() {
@@ -286,5 +338,19 @@ mod tests {
         assert_eq!(result.copied, 0);
         assert_eq!(result.skipped, 2);
         assert!(result.errors.is_empty());
+    }
+
+    #[test]
+    fn archive_for_state_records_source_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("shot.png");
+        fs::write(&src, b"png-bytes").unwrap();
+        let state = crate::library::AppState::for_test(dir.path().join("lib"));
+        state.ensure_dirs().unwrap();
+        let result = archive_to_cloud_for(&state, vec![src.display().to_string()]).unwrap();
+        assert_eq!(result.copied, 1);
+        let shelved = crate::shelf::snapshot(&state).unwrap();
+        let source = src.canonicalize().unwrap().display().to_string();
+        assert!(shelved.paths.iter().any(|p| p == &source));
     }
 }

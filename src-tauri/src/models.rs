@@ -21,6 +21,8 @@ pub struct Asset {
     #[serde(default)]
     pub source_kind: String,
     pub source_ref: Option<String>,
+    #[serde(default)]
+    pub content_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
